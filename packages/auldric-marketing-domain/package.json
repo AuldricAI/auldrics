@@ -15,6 +15,10 @@
       "types": "./src/errors.ts",
       "import": "./src/errors.ts"
     },
+    "./authorization": {
+      "types": "./src/authorization.ts",
+      "import": "./src/authorization.ts"
+    },
     "./canonical": {
       "types": "./src/canonical.ts",
       "import": "./src/canonical.ts"

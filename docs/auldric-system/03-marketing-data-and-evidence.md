@@ -1,10 +1,10 @@
 # Marketing data and evidence
 
-This document preserves the ownership rules for issues #5, #6, #8, and #9. Issues #5 and #8 provide
-the isolated identity-routing, physical organization-database, and canonical Marketing content
-foundations. Issue #9 now provides the bounded evidence compiler, canonical evidence registry, and
-authorized package service. Production T3 request-authority/role composition remains owned by #6;
-no provider, prompt, session, transport, or client integration is claimed here.
+This document preserves the ownership rules for issues #5, #6, #8, and #9. Issues #5, #6, and #8
+now provide the isolated identity-routing, physical organization-database, server request-authority
+and role composition, and canonical Marketing content foundations. Issue #9 provides the bounded
+evidence compiler, canonical evidence registry, and authorized package service. No Marketing RPC,
+provider, prompt, transport, or client integration is claimed here.
 
 ## Implemented issue #5 boundary
 
@@ -24,19 +24,27 @@ no provider, prompt, session, transport, or client integration is claimed here.
   retained T3 reference values. Retained actor mappings are global identity routes, not active
   organization membership.
 
-## Implemented issue #8 boundary
+## Implemented issues #6 and #8 boundary
 
+- Control schema v2 upgrades legacy memberships to viewer, validates exact role DDL, and rejects
+  added membership triggers or views.
 - Organization schema v2 adds canonical heads, revisions, normalized source/review/decision edges,
   and idempotency receipts. Schema v3 transactionally seals existing revision children and enforces
-  workspace-wide canonical-key uniqueness; exact v1 and v2 upgrade while partial schemas fail
-  closed.
+  workspace-wide canonical-key uniqueness. Schema v4 adds immutable role-at-action receipts;
+  migrated pre-v4 revisions use
+  `legacy-unrecorded`; migration never invents a historical viewer or privileged role.
+- A server-held recovery capability binds one exact workspace and actor. It can promote that active
+  actor only when a migrated organization has zero active approvers. Ordinary principals cannot
+  invoke recovery, and demoting or revoking the final active approver fails closed.
 - Sources, workflow instances, plans, artifact heads/revisions, saved outputs, reviews, decisions,
   and next actions are read and written only through the resolved physical organization database.
 - Every write carries an expected version, idempotency key, canonical claim, actor reference,
   schema reference, and relevant definition, workflow, environment, lineage, review, decision, or
   registered-renderer references. Success is the committed database read-back.
 - A separate injected content-operation authorizer composes with #5 resolution. It neither expands
-  lifecycle permissions nor accepts a wire actor. Issue #6 still owns the production role adapter.
+  lifecycle permissions nor accepts a wire actor. The server adapter revalidates native session and
+  sidecar actor on every operation, then applies the viewer/editor/reviewer/approver matrix while
+  the organization store holds the membership lock through the database operation.
 - Public workspace resolution returns binding metadata without a database handle. A package-
   internal capability lets only the canonical store compose over the live handle; production
   consumers do not receive a raw canonical mutation path.
@@ -51,10 +59,14 @@ no provider, prompt, session, transport, or client integration is claimed here.
   server code or a filesystem administrator, which remain inside the local database trust boundary.
 - Registered outputs are revisioned under saved-output identities and may project an exact
   canonical revision; they cannot overwrite artifact heads or chain through another saved output.
+- The canonical snapshot export reads every current head under the same membership lock and
+  per-operation actor revalidation. Its result identifies the exporting actor and role; there is no
+  detached authorization preflight that can race a reassignment or revocation.
 
-That boundary is canonical persistence, conflict, and read-back infrastructure; the separate #9
-package boundary is described below. Neither boundary proves that #11 consequential audit, #18 Day
-0, or #19 workflow/artifact catalogs exist.
+This is canonical persistence, conflict, read-back, and authorization infrastructure. It is not
+proof that a production invitation flow, Marketing RPC/UI, general full-text search, rendered or
+share export, #11 full consequential audit, #18 Day 0 kernel, or #19 workflow/artifact catalogs
+exist. The separate implemented #9 package boundary is described below.
 
 ## Ownership target
 

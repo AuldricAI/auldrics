@@ -2,10 +2,15 @@ import type * as NodeSqlite from "node:sqlite";
 
 import * as Effect from "effect/Effect";
 
-import type { MarketingActorId, MarketingWorkspaceSelection } from "./identity.ts";
+import type {
+  MarketingActorId,
+  MarketingWorkspaceRole,
+  MarketingWorkspaceSelection,
+} from "./identity.ts";
 
 export interface InternalResolvedOrganizationWorkspaceDatabase {
   readonly marketingActorId: MarketingActorId;
+  readonly marketingRole: MarketingWorkspaceRole;
   readonly selection: MarketingWorkspaceSelection;
   readonly databaseKey: string;
   readonly databasePath: string;

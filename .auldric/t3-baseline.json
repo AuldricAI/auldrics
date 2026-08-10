@@ -111,10 +111,10 @@
     "generatedDistributionFiles": [
       {
         "path": "pnpm-lock.yaml",
-        "owner": "#5 and #27",
-        "reason": "Register the additive Auldric public-site and Marketing organization-workspace package importers, including each package's direct test runner, without changing shared dependency versions.",
-        "contentSha256": "2d39bc3994d710402bc11cc2fc4f2a88361b619b46378aa8adc1f76e607ca679",
-        "test": "pnpm --filter=@auldric/public... --filter=@auldric/marketing-domain... install --frozen-lockfile --offline && pnpm --filter @auldric/public --filter @auldric/marketing-domain test"
+        "owner": "#5, #6, and #27",
+        "reason": "Register the additive Auldric public-site and Marketing organization-workspace importers plus the server's direct Marketing-domain composition dependency without changing shared dependency versions.",
+        "contentSha256": "21c41f51b5b81fcd10f45541928d6bc37f96a4895eb67d28c609bc4d1c0894e0",
+        "test": "pnpm --filter=@auldric/public... --filter=@auldric/marketing-domain... --filter=t3... install --frozen-lockfile --offline && pnpm --filter @auldric/public --filter @auldric/marketing-domain test && pnpm --dir apps/server test src/auth/AuldricMarketingAuthorization.test.ts"
       }
     ],
     "permanentGovernanceFiles": [

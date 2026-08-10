@@ -165,6 +165,8 @@ function makeStores(root: string) {
       }
       return Effect.succeed(grant.actor);
     },
+    authorizeRoleAdministration: () =>
+      Effect.fail(new MarketingActorResolutionError({ reason: "request_authority_rejected" })),
   });
   const canonicalStore = makeMarketingCanonicalStore({
     workspaceStore,

@@ -231,6 +231,58 @@
         "proposal": "Propose the verified T3 Connect actor seam upstream after explicit user permission."
       },
       "test": "pnpm --dir packages/shared test src/auldric-connect-actor-provenance.test.ts src/relayJwt.test.ts"
+    },
+    {
+      "path": "apps/server/package.json",
+      "owner": "#6",
+      "reason": "Declare the server's direct dependency on the isolated Marketing-domain package used by its authorization composition adapter.",
+      "contentSha256": "8a5ef778175b7bd9c85ac0a26704560e7b0e9ae56bb35de7fd495e5128e70ff3",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir apps/server test src/auth/AuldricMarketingAuthorization.test.ts && pnpm --dir apps/server typecheck"
+    },
+    {
+      "path": "apps/server/src/auth/AuldricMarketingAuthorization.ts",
+      "owner": "#6",
+      "reason": "Compose opaque native session authority, exact invitation and recovery grants, organization membership, role policy, and canonical-content authorization with per-operation actor revalidation.",
+      "contentSha256": "75f8fbbf3742ef21aa9a2ea9b8d81014f9308d23e0b0f65f2a76b782f6d5cd21",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir apps/server test src/auth/AuldricMarketingAuthorization.test.ts && pnpm --dir apps/server typecheck"
+    },
+    {
+      "path": "apps/server/src/auth/AuldricMarketingAuthorization.test.ts",
+      "owner": "#6",
+      "reason": "Prove the real lock-scoped canonical export rejects copied capabilities and established HTTP or WebSocket principals after native revocation, expiry, unlink, or relink.",
+      "contentSha256": "f3cb567de5f8607063a36deb812630d97d8c6d90cb4f4c165d02e08132ea41e0",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir apps/server test src/auth/AuldricMarketingAuthorization.test.ts && pnpm --dir apps/server typecheck"
+    },
+    {
+      "path": "apps/server/src/server.ts",
+      "owner": "#6",
+      "reason": "Install the Marketing authorization service only after the native EnvironmentAuth layer and retain native authentication as the shared runtime authority.",
+      "contentSha256": "13222bb5288b768b5facb66443c4cb064d5d2853b9355cc2ed93aa99e81de388",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir apps/server test src/auth/AuldricMarketingAuthorization.test.ts && pnpm --dir apps/server typecheck"
     }
   ]
 }

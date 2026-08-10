@@ -32,6 +32,19 @@ export const MarketingWorkspaceId = makeMarketingIdentifier("mwsp_").pipe(
 );
 export type MarketingWorkspaceId = typeof MarketingWorkspaceId.Type;
 
+export const MarketingWorkspaceRole = Schema.Literals(["viewer", "editor", "reviewer", "approver"]);
+export type MarketingWorkspaceRole = typeof MarketingWorkspaceRole.Type;
+
+/** Historical canonical revisions predate role capture and must not receive a fabricated role. */
+export const MarketingRoleAtAction = Schema.Literals([
+  "viewer",
+  "editor",
+  "reviewer",
+  "approver",
+  "legacy-unrecorded",
+]);
+export type MarketingRoleAtAction = typeof MarketingRoleAtAction.Type;
+
 export const MarketingSourceId = makeMarketingIdentifier("msrc_").pipe(
   Schema.brand("MarketingSourceId"),
 );

@@ -17,9 +17,9 @@ subject: <relay-verified cloud user subject>
 
 The `(issuer, subject)` tuple is an identity reference, not a credential, role, organization id,
 workspace id, or generic T3 permission. The issuer is normalized by native T3 relay verification;
-the tuple prevents the same subject from colliding across first-party or self-hosted relays. Issue
-#5 maps this trusted reference to organization and workspace records; issue #6's role matrix
-authorizes every Marketing operation after that mapping.
+the tuple prevents the same subject from colliding across first-party or self-hosted relays. The
+organization store maps this trusted reference to organization, workspace, and current membership
+role records; the issue #6 adapter authorizes every Marketing operation after that mapping.
 
 ## Trust path
 
@@ -59,8 +59,8 @@ The sidecar lives below the dedicated Auldric Marketing state root, never below 
 - `auldric_marketing_auth_session_actor`
 
 The server-owned `AuldricMarketingStateRoot` boundary resolves the configured root once to a
-canonical path. The actor sidecar consumes that service now; the issue #5 workspace-store adapter
-must receive the same resolved path when the role composition lands. Aliases into T3's state
+canonical path. The actor sidecar and organization-workspace adapter consume that same service;
+neither opens Marketing storage through T3's native SQLite client. Aliases into T3's state
 directory or database files fail closed. New dedicated roots receive a restrictive marker and
 mode; an explicitly configured pre-existing operator directory is not chmod'd unless it already
 contains the exact Auldric marker. Sidecar database, WAL, and shared-memory files use restrictive
@@ -79,6 +79,46 @@ share one process-local coordinator for every factory resolving the same canonic
 Every relink rotates the generation and deletes old actor bindings; unlink deletes the active link
 and all bindings. A grant minted immediately before unlink can no longer bind afterward, and an old
 HTTP session or WebSocket ticket becomes actorless on the next Marketing revalidation.
+
+## Marketing roles and operation checks
+
+The production composition uses an empty server-created capability backed by a `WeakMap`. Copying
+or serializing it loses authority. Its native `AuthSessionId` and any trusted invitation grant stay
+server-side. Every organization resolution and canonical-content authorization reloads the native
+session and sidecar actor; a cached HTTP or WebSocket principal is never sufficient by itself.
+
+Membership roles are hierarchical and checked against an exact operation vocabulary:
+
+| Role       | Allowed operation categories                                   |
+| ---------- | -------------------------------------------------------------- |
+| `viewer`   | list, read, fact search, export                                |
+| `editor`   | viewer operations plus create, edit, and save                  |
+| `reviewer` | editor operations plus create or revise a review               |
+| `approver` | reviewer operations plus create or revise an approval decision |
+
+Every one of issue #8's canonical operations has one explicit category. A new organization owner
+is an approver. A normal join is a viewer unless a server-held invitation capability binds the
+exact organization, workspace, and requested role; a client cannot select its own role. Role
+administration is a separate injected capability and does not expand issue #5's lifecycle
+permission vocabulary. An approver may revoke a membership, but membership and approver authority
+are established before inspecting workspace existence or organization bindings. Unauthorized
+probes therefore receive one closed rejection. Demoting or revoking the last active approver fails
+closed.
+
+The control schema migration maps every legacy membership to `viewer`, never to a privileged role.
+If that leaves an upgraded organization with zero approvers, recovery requires a distinct
+server-held capability bound to the exact workspace and active target actor; the target must be the
+request actor and recovery is rejected once any active approver exists. Ordinary principals and
+invitation grants cannot self-promote through this path. The schema validates the exact membership
+table and rejects added views or triggers. Role values are decoded on every lookup. Resolution
+holds a state-root-scoped membership lock through authorization and the canonical database
+operation, so reassignment or revocation cannot split an operation between two role states.
+Consequential canonical writes store an immutable actor-role snapshot beside the revision; later
+role changes do not rewrite history. Pre-#6 revisions are explicitly migrated as
+`legacy-unrecorded`, never falsely labelled `viewer` or a privileged role. Canonical snapshot
+export is also data-producing rather than a detached permission check: it reads current heads and
+returns exporter actor/role attribution while the same lock is held. Issue #11 still owns the
+broader rationale, before/after state, and cross-system audit model.
 
 ## Fail-closed cases
 
@@ -126,6 +166,9 @@ UI state to expire.
   unchanged.
 - The public hosted route is presentation-only until a connected environment authenticates the
   request and exposes Marketing RPC capability.
+- The current T3 Connect ingress supports one active cloud identity link per environment. These
+  role checks prove policy for every role, but do not yet prove simultaneous multi-user ingress on
+  one environment.
 - Marketing credentials, memberships, and roles must never grant Dev, Connect, relay, device,
   provider, tool, terminal, Git, preview, or orchestration permission.
 
@@ -133,11 +176,14 @@ UI state to expire.
 actor capability, bind it in an isolated exact-schema Auldric sidecar, and revalidate it per
 Marketing operation; subject strings are private provenance carriers and diagnostics only.
 
-**Next action:** compose issue #5's injected organization/workspace authority and issue #8's
-separate canonical-content requirement behind the server-owned revalidation port, then implement
-and test the complete viewer/editor/reviewer/approver matrix without accepting raw ids as authority.
+**Next action:** expose this server-owned authority only through the bounded Marketing RPC and
+invitation consumers that own their wire contracts, then prove the complete new-user path in the
+Marketing UI.
 
-**Parked until:** role-matrix implementation until issue #8's exact canonical-content contract is
-integrated. Opening the upstream verified-actor proposal is separately blocked on explicit user
-permission; no upstream issue or pull request currently exists. Local-only Marketing identity
-remains parked because T3 exposes no equivalent verified human actor for local sessions.
+**Parked until:** simultaneous multi-user ingress, production invitation issuance, general
+full-text search, rendered/share export, and the download UI remain consumers or upstream
+dependencies; the implemented canonical snapshot export does not pretend those product paths
+exist. Opening the upstream verified-actor proposal is separately
+blocked on explicit user permission; no upstream issue or pull request currently exists.
+Local-only Marketing identity remains parked because T3 exposes no equivalent verified human actor
+for local sessions.

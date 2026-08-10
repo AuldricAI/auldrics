@@ -73,8 +73,9 @@ path changed after the pin. It fails changes outside these categories:
 
 Generated distribution entries are permanent records without an expiry or unrelated upstream-issue
 link. Their verification command comes from a closed argv manifest: the current `pnpm-lock.yaml`
-entry performs a filtered frozen offline install, then runs both the Auldric public and Marketing
-domain tests. Commands are spawned directly without a shell.
+entry performs a filtered frozen offline install for the public, Marketing-domain, and server
+importers, then runs the Auldric public and Marketing domain tests plus the server's Marketing
+authorization composition test. Commands are spawned directly without a shell.
 
 The focused GitHub workflow [`.github/workflows/auldric-t3-baseline.yml`](../../.github/workflows/auldric-t3-baseline.yml)
 runs the guard tests, fetched ancestry/drift check, and every declared baseline verification on
