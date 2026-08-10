@@ -301,6 +301,15 @@ const EnvironmentOrchestrationDispatchErrors = [
   EnvironmentInternalError,
 ] as const;
 
+/** Server-created identity provenance attached only after T3 authenticates the request. */
+export const EnvironmentVerifiedActor = Schema.Struct({
+  source: Schema.Literal("t3-connect"),
+  assurance: Schema.Literal("relay-signed-dpop"),
+  issuer: TrimmedNonEmptyString,
+  subject: TrimmedNonEmptyString,
+});
+export type EnvironmentVerifiedActor = typeof EnvironmentVerifiedActor.Type;
+
 export interface EnvironmentSessionPrincipalShape {
   readonly sessionId: AuthSessionId;
   readonly subject: string;
@@ -308,6 +317,7 @@ export interface EnvironmentSessionPrincipalShape {
   readonly scopes: ReadonlySet<AuthEnvironmentScope>;
   readonly proofKeyThumbprint?: string;
   readonly expiresAt?: DateTime.DateTime;
+  readonly verifiedActor?: EnvironmentVerifiedActor;
 }
 
 export class EnvironmentAuthenticatedPrincipal extends Context.Service<

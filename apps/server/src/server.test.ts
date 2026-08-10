@@ -1219,6 +1219,14 @@ const decodeCompactJwtPayload = <A>(token: string): A => {
   return JSON.parse(Buffer.from(encodedPayload, "base64url").toString("utf8")) as A;
 };
 
+const decodeSessionTokenPayload = <A>(token: string): A => {
+  const encodedPayload = token.split(".")[0];
+  if (!encodedPayload) {
+    throw new Error("Session token does not contain a payload.");
+  }
+  return JSON.parse(Buffer.from(encodedPayload, "base64url").toString("utf8")) as A;
+};
+
 class AuthenticationGetterError extends Data.TaggedError("AuthenticationGetterError")<{
   readonly message: string;
 }> {}
@@ -2664,10 +2672,17 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(relayConfigResponse.status, 200);
 
       const now = yield* DateTime.now;
+      const tokenUrl = yield* getHttpServerUrl("/oauth/token");
+      const tokenProof = makeDpopProof({
+        method: "POST",
+        url: tokenUrl,
+        iat: Math.floor(now.epochMilliseconds / 1_000),
+        jti: "documented-endpoint-token-proof",
+      });
       const request = makeCloudMintCredentialRequest({
         privateKey: cloudKeyPair.privateKey,
         environmentId: testEnvironmentDescriptor.environmentId,
-        clientProofKeyThumbprint: "client-proof-key-thumbprint",
+        clientProofKeyThumbprint: tokenProof.thumbprint,
         jti: "cloud-mint-jti-documented-endpoint",
         nonce: "cloud-mint-nonce-documented-endpoint",
         issuedAt: DateTime.formatIso(now),
@@ -2693,6 +2708,76 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         decodeCompactJwtPayload<{ readonly requestNonce?: string }>(body.proof!).requestNonce,
         "cloud-mint-nonce-documented-endpoint",
       );
+      const tokenExchange = yield* exchangeAccessToken(body.credential!, {
+        headers: { dpop: tokenProof.proof },
+        scope: "orchestration:read orchestration:operate terminal:operate review:write relay:read",
+      });
+      assert.equal(tokenExchange.response.status, 200);
+      assert.equal(tokenExchange.body.token_type, "DPoP");
+      const accessToken = tokenExchange.body.access_token;
+      assert.isString(accessToken);
+      const sessionClaims = decodeSessionTokenPayload<{
+        readonly sub?: string;
+        readonly method?: string;
+        readonly actor?: {
+          readonly source?: string;
+          readonly assurance?: string;
+          readonly issuer?: string;
+          readonly subject?: string;
+        };
+      }>(accessToken!);
+      assert.equal(sessionClaims.sub, "cloud-connect");
+      assert.equal(sessionClaims.method, "dpop-access-token");
+      assert.isUndefined(sessionClaims.actor);
+
+      const sessionUrl = yield* getHttpServerUrl("/api/auth/session");
+      const sessionProof = makeDpopProof({
+        method: "GET",
+        url: sessionUrl,
+        iat: Math.floor(now.epochMilliseconds / 1_000),
+        jti: "documented-endpoint-session-proof",
+        accessToken: accessToken!,
+        privateKey: tokenProof.privateKey,
+        publicJwk: tokenProof.publicJwk,
+      });
+      const authenticatedSessionResponse = yield* fetchEffect(sessionUrl, {
+        headers: {
+          authorization: `DPoP ${accessToken}`,
+          dpop: sessionProof.proof,
+        },
+      });
+      const authenticatedSession = yield* responseJsonEffect<{
+        readonly authenticated: boolean;
+        readonly sessionMethod?: string;
+      }>(authenticatedSessionResponse);
+      assert.equal(authenticatedSessionResponse.status, 200);
+      assert.equal(authenticatedSession.authenticated, true);
+      assert.equal(authenticatedSession.sessionMethod, "dpop-access-token");
+
+      const wsTicketUrl = yield* getHttpServerUrl("/api/auth/websocket-ticket");
+      const wsTicketProof = makeDpopProof({
+        method: "POST",
+        url: wsTicketUrl,
+        iat: Math.floor(now.epochMilliseconds / 1_000),
+        jti: "documented-endpoint-websocket-ticket-proof",
+        accessToken: accessToken!,
+        privateKey: tokenProof.privateKey,
+        publicJwk: tokenProof.publicJwk,
+      });
+      const wsTicketResponse = yield* fetchEffect(wsTicketUrl, {
+        method: "POST",
+        headers: {
+          authorization: `DPoP ${accessToken}`,
+          dpop: wsTicketProof.proof,
+        },
+      });
+      const wsTicket = yield* responseJsonEffect<{ readonly ticket: string }>(wsTicketResponse);
+      assert.equal(wsTicketResponse.status, 200);
+      const wsUrl = `${yield* getWsServerUrl("/ws", { authenticated: false })}?wsTicket=${encodeURIComponent(wsTicket.ticket)}`;
+      const config = yield* Effect.scoped(
+        withWsRpcClient(wsUrl, (client) => client[WS_METHODS.serverGetConfig]({})),
+      );
+      assert.equal(config.environment.environmentId, testEnvironmentDescriptor.environmentId);
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 

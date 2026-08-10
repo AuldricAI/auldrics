@@ -63,7 +63,8 @@ path changed after the pin. It fails changes outside these categories:
 - new files below a machine-declared Auldric Marketing root;
 - the exact distribution and governance files declared in the baseline file;
 - a baseline-owned generated distribution file registered by exact path and exact content hash;
-- an existing T3-owned path with a valid temporary entry in the shared-core allowlist.
+- an existing T3-owned path or new shared-core seam with a valid exact-path temporary entry in the
+  shared-core allowlist.
 
 Generated distribution entries are permanent records without an expiry or unrelated upstream-issue
 link. Their verification command comes from a closed argv manifest: the current `pnpm-lock.yaml`
@@ -144,12 +145,21 @@ and is empty by default. Each entry is exact-path only and must include:
 }
 ```
 
-Expired entries, duplicate paths, missing metadata, a changed content hash, non-T3 paths, and non-T3
-upstream links fail the guard. Upstream status may be `related`, `proposed`, `accepted`, or
-`rejected`; use `related` when the link is context rather than an exact proposal for the patch. The
-test must exactly match a reviewed command in the guard's closed manifest. The owner must remove the
-seam or refresh it through review before its expiry. A generic missing capability remains an
-upstream dependency; the allowlist is not permission to fork Dev.
+Expired entries, duplicate or overlapping classifications, missing metadata, changed content hashes,
+unsafe repository paths, and non-T3 upstream links fail the guard. Upstream status may be `pending`,
+`related`, `proposed`, `accepted`,
+or `rejected`; use `related` when the link is context rather than an exact proposal for the patch.
+A `pending` entry is reserved for a proposal that has not been opened because explicit user
+permission is still missing. It must record `"blocking": true` and a plain-language `proposal`, and
+must not claim a URL. Replace it with `proposed` plus the exact T3 issue or pull-request URL only
+after permission is granted and the proposal actually exists. The test must exactly match a
+reviewed command in the guard's closed manifest. The owner must remove the seam or refresh it
+through review before its expiry. A generic missing capability remains an upstream dependency; the
+allowlist is not permission to fork Dev.
+
+New core files use the same allowlist rather than an additive prefix. Their exact path and full-file
+hash are mandatory; suffixes, sibling files, copies, renames, and paths already covered by a broad
+additive Marketing root remain unclassified and fail the guard.
 
 ## Rollback and recovery
 

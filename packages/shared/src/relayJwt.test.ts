@@ -3,7 +3,7 @@ import * as NodeCrypto from "node:crypto";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
-import { RelayJwtError, signRelayJwt, verifyRelayJwt } from "./relayJwt.ts";
+import { normalizeRelayIssuer, RelayJwtError, signRelayJwt, verifyRelayJwt } from "./relayJwt.ts";
 
 describe("relayJwt", () => {
   it.effect("preserves signing context and the JOSE cause", () =>
@@ -54,5 +54,14 @@ describe("relayJwt", () => {
 
     expect(RelayJwtError.diagnosticCode(error)).toBe("ERR_JWT_EXPIRED");
     expect(error.message).not.toContain("sensitive library detail");
+  });
+
+  it("normalizes secure relay origins before JWT comparison", () => {
+    expect(normalizeRelayIssuer(" HTTPS://Relay.Example.Test:443/// ")).toBe(
+      "https://relay.example.test",
+    );
+    expect(normalizeRelayIssuer("https://relay.example.test:444/")).toBe(
+      "https://relay.example.test:444",
+    );
   });
 });

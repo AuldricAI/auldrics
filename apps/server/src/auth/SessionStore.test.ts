@@ -10,6 +10,7 @@ import { PersistenceSqlError } from "../persistence/Errors.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as AuthSessions from "../persistence/AuthSessions.ts";
 import * as SessionStore from "./SessionStore.ts";
+import * as AuldricConnectActorProvenance from "./AuldricConnectActorProvenance.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 
 const makeServerConfigLayer = (
@@ -54,6 +55,7 @@ const failingSessionLookupCredentialLayer = Layer.effect(
   SessionStore.make,
 ).pipe(
   Layer.provide(failingSessionLookupRepositoryLayer),
+  Layer.provide(AuldricConnectActorProvenance.layer),
   Layer.provide(ServerSecretStore.layer),
   Layer.provide(SqlitePersistenceMemory),
   Layer.provide(makeServerConfigLayer()),

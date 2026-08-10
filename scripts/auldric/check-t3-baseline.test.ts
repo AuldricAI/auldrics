@@ -122,7 +122,48 @@ function writeGovernance(root: string, baseline: string): void {
   );
 }
 
-function writeAllowlist(root: string, expiresOn: string, reviewedContent: string): void {
+function writeAllowlist(
+  root: string,
+  expiresOn: string,
+  reviewedContent: string,
+  path = "apps/web/core.txt",
+): void {
+  write(
+    root,
+    ".auldric/shared-core-allowlist.json",
+    `${JSON.stringify(
+      {
+        schemaVersion: 1,
+        entries: [
+          {
+            path,
+            owner: "@maintainer",
+            reason: "Temporary boundary needed by the fixture",
+            contentSha256: sha256(reviewedContent),
+            expiresOn,
+            upstream: {
+              status: "related",
+              url: "https://github.com/pingdotgg/t3code/issues/123",
+            },
+            test: "pnpm --dir apps/web test src/productDomain.test.ts src/marketingRoute.test.tsx",
+          },
+        ],
+      },
+      null,
+      2,
+    )}\n`,
+  );
+}
+
+function writePendingProposalAllowlist(
+  root: string,
+  reviewedContent: string,
+  upstream: Record<string, unknown> = {
+    status: "pending",
+    blocking: true,
+    proposal: "Await explicit user permission before opening the upstream seam proposal.",
+  },
+): void {
   write(
     root,
     ".auldric/shared-core-allowlist.json",
@@ -132,14 +173,11 @@ function writeAllowlist(root: string, expiresOn: string, reviewedContent: string
         entries: [
           {
             path: "apps/web/core.txt",
-            owner: "@maintainer",
-            reason: "Temporary boundary needed by the fixture",
+            owner: "#6",
+            reason: "Temporary verified-actor seam fixture",
             contentSha256: sha256(reviewedContent),
-            expiresOn,
-            upstream: {
-              status: "related",
-              url: "https://github.com/pingdotgg/t3code/issues/123",
-            },
+            expiresOn: "2026-09-10",
+            upstream,
             test: "pnpm --dir apps/web test src/productDomain.test.ts src/marketingRoute.test.tsx",
           },
         ],
@@ -487,6 +525,50 @@ it("accepts a complete, unexpired exact-path shared-core seam", () => {
   }
 });
 
+it("binds a new shared-core seam by exact path and hash without allowing lookalikes", () => {
+  const { root, baseline } = createRepository();
+  try {
+    const reviewedPath = "apps/server/auldric-actor-seam.ts";
+    const reviewedContent = "export const seam = true;\n";
+    writeGovernance(root, baseline);
+    writeAllowlist(root, "2026-08-11", reviewedContent, reviewedPath);
+    write(root, reviewedPath, reviewedContent);
+    commitAll(root, "add exact reviewed core seam");
+
+    const accepted = inspect(root);
+    assert.equal(accepted.ok, true);
+    assert.equal(
+      accepted.fileDrift.find((entry) => entry.paths.includes(reviewedPath))?.category,
+      "temporary-shared-core-seam",
+    );
+
+    const lookalikePath = `${reviewedPath}.backup`;
+    write(root, lookalikePath, reviewedContent);
+    commitAll(root, "add unreviewed seam lookalike");
+    const rejected = inspect(root);
+    assert.equal(rejected.ok, false);
+    assert.include(rejected.violations, `unexpected shared-core edit: ${lookalikePath}`);
+  } finally {
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("rejects an exact allowlist entry hidden below a broad additive root", () => {
+  const { root, baseline } = createRepository();
+  try {
+    const reviewedPath = "apps/auldric-marketing/core-seam.ts";
+    const reviewedContent = "export const seam = true;\n";
+    writeGovernance(root, baseline);
+    writeAllowlist(root, "2026-08-11", reviewedContent, reviewedPath);
+    write(root, reviewedPath, reviewedContent);
+    commitAll(root, "overlap exact seam and additive root");
+
+    assert.throws(() => inspect(root), /overlaps an additive Marketing root/);
+  } finally {
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("rejects arbitrary content drift at an allowlisted shared-core path", () => {
   const { root, baseline } = createRepository();
   try {
@@ -523,6 +605,58 @@ it("rejects an expired shared-core seam", () => {
   }
 });
 
+it("accepts an explicitly blocking pending proposal without claiming an upstream URL", () => {
+  const { root, baseline } = createRepository();
+  try {
+    const reviewedContent = "pending proposal seam\n";
+    writeGovernance(root, baseline);
+    writePendingProposalAllowlist(root, reviewedContent);
+    write(root, "apps/web/core.txt", reviewedContent);
+    commitAll(root, "record blocking pending proposal");
+
+    assert.equal(inspect(root).ok, true);
+  } finally {
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("rejects a pending proposal that claims a URL or is not blocking", () => {
+  const claimedUrl = createRepository();
+  try {
+    const reviewedContent = "pending proposal seam\n";
+    writeGovernance(claimedUrl.root, claimedUrl.baseline);
+    writePendingProposalAllowlist(claimedUrl.root, reviewedContent, {
+      status: "pending",
+      blocking: true,
+      proposal: "Await permission.",
+      url: "https://github.com/pingdotgg/t3code/issues/123",
+    });
+    write(claimedUrl.root, "apps/web/core.txt", reviewedContent);
+    commitAll(claimedUrl.root, "claim unopened proposal URL");
+
+    assert.throws(() => inspect(claimedUrl.root), /url must be absent/);
+  } finally {
+    NodeFS.rmSync(claimedUrl.root, { recursive: true, force: true });
+  }
+
+  const nonBlocking = createRepository();
+  try {
+    const reviewedContent = "pending proposal seam\n";
+    writeGovernance(nonBlocking.root, nonBlocking.baseline);
+    writePendingProposalAllowlist(nonBlocking.root, reviewedContent, {
+      status: "pending",
+      blocking: false,
+      proposal: "Await permission.",
+    });
+    write(nonBlocking.root, "apps/web/core.txt", reviewedContent);
+    commitAll(nonBlocking.root, "make pending proposal non-blocking");
+
+    assert.throws(() => inspect(nonBlocking.root), /blocking must be true/);
+  } finally {
+    NodeFS.rmSync(nonBlocking.root, { recursive: true, force: true });
+  }
+});
+
 it("rejects a shared-core test outside the closed CI manifest", () => {
   const { root, baseline } = createRepository();
   try {
@@ -541,6 +675,104 @@ it("rejects a shared-core test outside the closed CI manifest", () => {
     commitAll(root, "declare an unreviewed test command");
 
     assert.throws(() => inspect(root), /not an approved declared shared-core test/);
+  } finally {
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("executes every declared shared-core test as closed pnpm argv", () => {
+  const { root, baseline } = createRepository();
+  try {
+    writeGovernance(root, baseline);
+    const commands = [
+      {
+        test: "pnpm --dir apps/web test src/productDomain.test.ts src/marketingRoute.test.tsx",
+        args: [
+          "--dir",
+          "apps/web",
+          "test",
+          "src/productDomain.test.ts",
+          "src/marketingRoute.test.tsx",
+        ],
+      },
+      {
+        test: "pnpm --dir apps/server test src/auth/auldric-verified-actor.test.ts src/auth/EnvironmentAuth.test.ts src/auth/SessionStore.test.ts",
+        args: [
+          "--dir",
+          "apps/server",
+          "test",
+          "src/auth/auldric-verified-actor.test.ts",
+          "src/auth/EnvironmentAuth.test.ts",
+          "src/auth/SessionStore.test.ts",
+        ],
+      },
+      {
+        test: "pnpm --dir apps/server test src/server.test.ts -t 'serves the documented T3 Connect mint credential endpoint'",
+        args: [
+          "--dir",
+          "apps/server",
+          "test",
+          "src/server.test.ts",
+          "-t",
+          "serves the documented T3 Connect mint credential endpoint",
+        ],
+      },
+      {
+        test: "pnpm --dir packages/contracts typecheck",
+        args: ["--dir", "packages/contracts", "typecheck"],
+      },
+      {
+        test: "pnpm --dir packages/shared test src/auldric-connect-actor-provenance.test.ts src/relayJwt.test.ts",
+        args: [
+          "--dir",
+          "packages/shared",
+          "test",
+          "src/auldric-connect-actor-provenance.test.ts",
+          "src/relayJwt.test.ts",
+        ],
+      },
+    ] as const;
+    write(
+      root,
+      ".auldric/shared-core-allowlist.json",
+      `${JSON.stringify(
+        {
+          schemaVersion: 1,
+          entries: commands.map((command, index) => ({
+            path: `apps/web/core-${String(index)}.txt`,
+            owner: "#4 or #6",
+            reason: "Closed command execution fixture",
+            contentSha256: "0".repeat(64),
+            expiresOn: "2026-08-11",
+            upstream: {
+              status: "related",
+              url: "https://github.com/pingdotgg/t3code/issues/123",
+            },
+            test: command.test,
+          })),
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    const invocations: Array<{ readonly step: DeclaredCommandStep; readonly cwd: string }> = [];
+
+    runDeclaredBaselineTests({
+      repoRoot: root,
+      now: new Date("2026-08-10T12:00:00Z"),
+      runCommand: (step, cwd) => {
+        invocations.push({ step, cwd });
+        return { status: 0 };
+      },
+    });
+
+    assert.deepEqual(
+      invocations,
+      commands.map((command) => ({
+        step: { command: "pnpm", args: [...command.args], shell: false },
+        cwd: root,
+      })),
+    );
   } finally {
     NodeFS.rmSync(root, { recursive: true, force: true });
   }

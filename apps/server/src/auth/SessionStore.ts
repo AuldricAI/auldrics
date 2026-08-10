@@ -5,8 +5,13 @@ import {
   type AuthClientMetadata,
   type AuthClientSession,
   type AuthEnvironmentScope,
+  EnvironmentVerifiedActor,
   type ServerAuthSessionMethod,
 } from "@t3tools/contracts";
+import {
+  isConnectCloudUserSessionSubject,
+  LEGACY_CONNECT_SESSION_SUBJECT,
+} from "@t3tools/shared/connectAuth";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
@@ -21,6 +26,7 @@ import * as Option from "effect/Option";
 
 import * as ServerConfig from "../config.ts";
 import * as AuthSessions from "../persistence/AuthSessions.ts";
+import * as AuldricConnectActorProvenance from "./AuldricConnectActorProvenance.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import {
   base64UrlDecodeUtf8,
@@ -38,6 +44,7 @@ export interface IssuedSession {
   readonly expiresAt: DateTime.DateTime;
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   readonly proofKeyThumbprint?: string;
+  readonly verifiedActor?: EnvironmentVerifiedActor;
 }
 
 export interface VerifiedSession {
@@ -49,6 +56,7 @@ export interface VerifiedSession {
   readonly subject: string;
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   readonly proofKeyThumbprint?: string;
+  readonly verifiedActor?: EnvironmentVerifiedActor;
 }
 
 export type SessionCredentialChange =
@@ -383,6 +391,10 @@ export class SessionStore extends Context.Service<
     readonly verifyWebSocketToken: (
       token: string,
     ) => Effect.Effect<VerifiedSession, SessionCredentialError>;
+    /** Reloaded for every Marketing operation; never authorize from a cached socket principal. */
+    readonly resolveVerifiedActor: (
+      sessionId: AuthSessionId,
+    ) => Effect.Effect<Option.Option<EnvironmentVerifiedActor>, SessionCredentialInternalError>;
     readonly listActive: () => Effect.Effect<
       ReadonlyArray<AuthClientSession>,
       SessionCredentialInternalError
@@ -464,9 +476,19 @@ export const make = Effect.gen(function* () {
   const serverConfig = yield* ServerConfig.ServerConfig;
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
   const authSessions = yield* AuthSessions.AuthSessionRepository;
+  const actorProvenance = yield* AuldricConnectActorProvenance.AuldricConnectActorProvenance;
   const signingSecret = yield* secretStore.getOrCreateRandom(SIGNING_SECRET_NAME, 32);
   const connectedSessionsRef = yield* Ref.make(new Map<string, number>());
   const changesPubSub = yield* PubSub.unbounded<SessionCredentialChange>();
+  const resolveActorOrNone = (sessionId: AuthSessionId) =>
+    actorProvenance.resolve(sessionId).pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("Marketing actor revalidation failed closed.", {
+          sessionId,
+          cause,
+        }).pipe(Effect.as(Option.none<EnvironmentVerifiedActor>())),
+      ),
+    );
   const cookieName = resolveSessionCookieName({
     mode: serverConfig.mode,
     port: serverConfig.port,
@@ -586,7 +608,10 @@ export const make = Effect.gen(function* () {
         v: 1,
         kind: "session",
         sid: sessionId,
-        sub: input?.subject ?? "browser",
+        sub:
+          input?.subject && isConnectCloudUserSessionSubject(input.subject)
+            ? LEGACY_CONNECT_SESSION_SUBJECT
+            : (input?.subject ?? "browser"),
         scopes: input?.scopes ?? AuthStandardClientScopes,
         method: input?.method ?? "browser-session-cookie",
         ...(input?.proofKeyThumbprint ? { jkt: input.proofKeyThumbprint } : {}),
@@ -610,7 +635,7 @@ export const make = Effect.gen(function* () {
       );
       const signature = signPayload(encodedPayload, signingSecret);
       const client = input?.client ?? createDefaultClientMetadata();
-      yield* authSessions
+      const createNativeSession = authSessions
         .create({
           sessionId,
           subject: claims.sub,
@@ -628,6 +653,30 @@ export const make = Effect.gen(function* () {
           expiresAt,
         })
         .pipe(Effect.mapError((cause) => new SessionCredentialIssueError({ sessionId, cause })));
+      const privateActorCarrier =
+        input?.method === "dpop-access-token" &&
+        input.proofKeyThumbprint &&
+        input.subject &&
+        isConnectCloudUserSessionSubject(input.subject)
+          ? input.subject
+          : undefined;
+      const verifiedActor = privateActorCarrier
+        ? (yield* actorProvenance
+            .bindSession({
+              sessionId,
+              signedCarrier: privateActorCarrier,
+              createNativeSession,
+              rollbackNativeSession: authSessions
+                .revoke({
+                  sessionId,
+                  revokedAt: issuedAt,
+                })
+                .pipe(Effect.ignore),
+            })
+            .pipe(
+              Effect.mapError((cause) => new SessionCredentialIssueError({ sessionId, cause })),
+            )).actor
+        : (yield* createNativeSession, undefined);
       yield* emitUpsert(
         toAuthClientSession({
           sessionId,
@@ -650,6 +699,7 @@ export const make = Effect.gen(function* () {
         expiresAt: expiresAt,
         scopes: claims.scopes,
         ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
+        ...(verifiedActor ? { verifiedActor } : {}),
       } satisfies IssuedSession;
     },
   );
@@ -703,6 +753,14 @@ export const make = Effect.gen(function* () {
         });
       }
 
+      const verifiedActorOption =
+        claims.method === "dpop-access-token" &&
+        claims.jkt &&
+        row.value.method === "dpop-access-token"
+          ? yield* resolveActorOrNone(claims.sid)
+          : Option.none<EnvironmentVerifiedActor>();
+      const verifiedActor = Option.getOrUndefined(verifiedActorOption);
+
       return {
         sessionId: claims.sid,
         token,
@@ -712,6 +770,7 @@ export const make = Effect.gen(function* () {
         subject: claims.sub,
         scopes: claims.scopes,
         ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
+        ...(verifiedActor ? { verifiedActor } : {}),
       } satisfies VerifiedSession;
     },
   );
@@ -809,6 +868,12 @@ export const make = Effect.gen(function* () {
       });
     }
 
+    const verifiedActorOption =
+      row.value.method === "dpop-access-token"
+        ? yield* resolveActorOrNone(row.value.sessionId)
+        : Option.none<EnvironmentVerifiedActor>();
+    const verifiedActor = Option.getOrUndefined(verifiedActorOption);
+
     return {
       sessionId: row.value.sessionId,
       token,
@@ -817,7 +882,29 @@ export const make = Effect.gen(function* () {
       expiresAt: row.value.expiresAt,
       subject: row.value.subject,
       scopes: row.value.scopes,
+      ...(verifiedActor ? { verifiedActor } : {}),
     } satisfies VerifiedSession;
+  });
+
+  const resolveVerifiedActor: SessionStore["Service"]["resolveVerifiedActor"] = Effect.fn(
+    "SessionStore.resolveVerifiedActor",
+  )(function* (sessionId) {
+    const observedAt = yield* DateTime.now;
+    const row = yield* authSessions
+      .getById({ sessionId })
+      .pipe(
+        Effect.mapError((cause) => new SessionCredentialVerificationError({ sessionId, cause })),
+      );
+    if (
+      Option.isNone(row) ||
+      row.value.revokedAt !== null ||
+      row.value.expiresAt.epochMilliseconds <= observedAt.epochMilliseconds ||
+      row.value.method !== "dpop-access-token"
+    ) {
+      yield* actorProvenance.deleteSessions([sessionId]);
+      return Option.none<EnvironmentVerifiedActor>();
+    }
+    return yield* resolveActorOrNone(sessionId);
   });
 
   const listActive: SessionStore["Service"]["listActive"] = Effect.fn("SessionStore.listActive")(
@@ -853,6 +940,7 @@ export const make = Effect.gen(function* () {
         })
         .pipe(Effect.mapError((cause) => new SessionRevocationError({ sessionId, cause })));
       if (revoked) {
+        yield* actorProvenance.deleteSessions([sessionId]);
         yield* Ref.update(connectedSessionsRef, (current) => {
           const next = new Map(current);
           next.delete(sessionId);
@@ -879,6 +967,7 @@ export const make = Effect.gen(function* () {
         ),
       );
     if (revokedSessionIds.length > 0) {
+      yield* actorProvenance.deleteSessions(revokedSessionIds);
       yield* Ref.update(connectedSessionsRef, (current) => {
         const next = new Map(current);
         for (const revokedSessionId of revokedSessionIds) {
@@ -904,6 +993,7 @@ export const make = Effect.gen(function* () {
     verify,
     issueWebSocketToken,
     verifyWebSocketToken,
+    resolveVerifiedActor,
     listActive,
     get streamChanges() {
       return Stream.fromPubSub(changesPubSub);
@@ -915,4 +1005,7 @@ export const make = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(SessionStore, make).pipe(Layer.provideMerge(AuthSessions.layer));
+export const layer = Layer.effect(SessionStore, make).pipe(
+  Layer.provideMerge(AuthSessions.layer),
+  Layer.provideMerge(AuldricConnectActorProvenance.layer),
+);

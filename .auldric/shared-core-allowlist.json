@@ -36,6 +36,201 @@
         "url": "https://github.com/pingdotgg/t3code/issues/5020"
       },
       "test": "pnpm --dir apps/web test src/productDomain.test.ts src/marketingRoute.test.tsx"
+    },
+    {
+      "path": "apps/server/src/auth/AuldricMarketingStateRoot.ts",
+      "owner": "#5 and #6",
+      "reason": "Resolve one canonical dedicated Marketing state root for actor provenance and require the server-owned organization workspace adapter to reuse it without touching T3 state.",
+      "contentSha256": "67cd916a15549e7e196b7867833434190c053f513b2a20e1bd283a7c7dc144fd",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir apps/server test src/auth/auldric-verified-actor.test.ts src/auth/EnvironmentAuth.test.ts src/auth/SessionStore.test.ts"
+    },
+    {
+      "path": "apps/server/src/auth/AuldricConnectActorProvenance.ts",
+      "owner": "#6",
+      "reason": "Keep signed Marketing actor provenance in an exact-schema sidecar outside T3 state.sqlite, with generation-bound lifecycle and fail-closed revalidation.",
+      "contentSha256": "70c4b63423a0fadffeb65208622b0263691092dd4d12b902ffd3293fc86f97a1",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir apps/server test src/auth/auldric-verified-actor.test.ts src/auth/EnvironmentAuth.test.ts src/auth/SessionStore.test.ts"
+    },
+    {
+      "path": "apps/server/src/auth/EnvironmentAuth.ts",
+      "owner": "#6",
+      "reason": "Sequence verified cloud-link lifecycle and proof-bound pairing through the private actor-provenance boundary.",
+      "contentSha256": "42e4e6cc04fe9a63ef864e9f537aed72caa33f5ea97f3344a3ec34791ef95af3",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir apps/server test src/auth/auldric-verified-actor.test.ts src/auth/EnvironmentAuth.test.ts src/auth/SessionStore.test.ts"
+    },
+    {
+      "path": "apps/server/src/auth/PairingGrantStore.ts",
+      "owner": "#6",
+      "reason": "Redact the private signed carrier from native pairing snapshots, events, and errors while preserving the legacy public subject.",
+      "contentSha256": "4d78891c035360558a4c8dd3e382d6c9cf181e28022940df5ceafd75797b8425",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir apps/server test src/auth/auldric-verified-actor.test.ts src/auth/EnvironmentAuth.test.ts src/auth/SessionStore.test.ts"
+    },
+    {
+      "path": "apps/server/src/auth/SessionStore.test.ts",
+      "owner": "#6",
+      "reason": "Keep native SessionStore fixtures explicit about the absence of Marketing actor provenance.",
+      "contentSha256": "8278848f3e6f84bfb3a2a588877e36a83c7256abecdf88735626cb0e3f92e516",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir apps/server test src/auth/auldric-verified-actor.test.ts src/auth/EnvironmentAuth.test.ts src/auth/SessionStore.test.ts"
+    },
+    {
+      "path": "apps/server/src/auth/SessionStore.ts",
+      "owner": "#6",
+      "reason": "Return a proof-bound token only after native session creation and sidecar binding, revoke orphans, and revalidate native plus Marketing liveness.",
+      "contentSha256": "66ea026c0972da163c9da557d2b9e6c6148303240b4f08d98cf36ac36ff409b1",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir apps/server test src/auth/auldric-verified-actor.test.ts src/auth/EnvironmentAuth.test.ts src/auth/SessionStore.test.ts"
+    },
+    {
+      "path": "apps/server/src/auth/auldric-verified-actor.test.ts",
+      "owner": "#6",
+      "reason": "Prove schema isolation, exact validation, lifecycle races, tamper handling, orphan cleanup, and Dev-safe actorless behavior.",
+      "contentSha256": "87ebc9a98ed5cce5a394fc7b4a3efc4bdb683aa6840c5284d7f9a9abd8c62b7a",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir apps/server test src/auth/auldric-verified-actor.test.ts src/auth/EnvironmentAuth.test.ts src/auth/SessionStore.test.ts"
+    },
+    {
+      "path": "apps/server/src/auth/utils.ts",
+      "owner": "#6",
+      "reason": "Sign and verify the versioned carrier with an environment-only secret before any Marketing authority is projected.",
+      "contentSha256": "f8fe661bdf622d9c6c19573a880054bbddc920963e6c6ccb46314d70c26f379c",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir apps/server test src/auth/auldric-verified-actor.test.ts src/auth/EnvironmentAuth.test.ts src/auth/SessionStore.test.ts"
+    },
+    {
+      "path": "apps/server/src/cloud/http.ts",
+      "owner": "#6",
+      "reason": "Establish or invalidate the verified cloud-link generation around native relay configuration without exposing the carrier.",
+      "contentSha256": "0c76fc100b73d1b7dd5ad0941c40de0c023f4e6cb2fdeb991ffa780632986d4d",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir apps/server test src/server.test.ts -t 'serves the documented T3 Connect mint credential endpoint'"
+    },
+    {
+      "path": "apps/server/src/server.test.ts",
+      "owner": "#6",
+      "reason": "Exercise real relay mint proof, DPoP HTTP authentication, WebSocket-ticket issuance, upgrade, and RPC use while proving carrier redaction.",
+      "contentSha256": "7a5b1acf7a1b1ad1dafbb8cf3ecf2b335799c8c96fee86a84baa0c10f9913443",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir apps/server test src/server.test.ts -t 'serves the documented T3 Connect mint credential endpoint'"
+    },
+    {
+      "path": "packages/contracts/src/environmentHttp.ts",
+      "owner": "#6",
+      "reason": "Type the server-created actor only on the opaque request principal without adding a client authority claim.",
+      "contentSha256": "fb3b250ed5b7af87bef3a249b70054484789f2905247d83260153825d323e9dd",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir packages/contracts typecheck"
+    },
+    {
+      "path": "packages/shared/src/auldric-connect-actor-provenance.test.ts",
+      "owner": "#6",
+      "reason": "Prove canonical issuer separation and strict versioned-carrier parsing without treating the carrier as authority.",
+      "contentSha256": "fc0944c8d48a1fc0e87ce06c034b9d10dd75856507a8866d26c5bb7844cada24",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir packages/shared test src/auldric-connect-actor-provenance.test.ts src/relayJwt.test.ts"
+    },
+    {
+      "path": "packages/shared/src/connectAuth.ts",
+      "owner": "#6",
+      "reason": "Define strict canonical issuer and generation carrier encoding while retaining the legacy public Connect label.",
+      "contentSha256": "5960b01a4c612f330f00d4baea90da1c8a9cd3dbab08f0a775d46c2fd56c6075",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir packages/shared test src/auldric-connect-actor-provenance.test.ts src/relayJwt.test.ts"
+    },
+    {
+      "path": "packages/shared/src/relayJwt.test.ts",
+      "owner": "#6",
+      "reason": "Prove secure relay issuer normalization preserves distinct non-default origins.",
+      "contentSha256": "24519b370668e3487ffcae1dedf420104c0cec8ec03c7f503bd840a5a99431d8",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir packages/shared test src/auldric-connect-actor-provenance.test.ts src/relayJwt.test.ts"
+    },
+    {
+      "path": "packages/shared/src/relayJwt.ts",
+      "owner": "#6",
+      "reason": "Canonicalize valid HTTPS relay origins before JWT issuer comparison without collapsing distinct issuers.",
+      "contentSha256": "8780b52d03c7e68d15e65bcb9349a26321512ec82e48637237f77bf811bdf51a",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir packages/shared test src/auldric-connect-actor-provenance.test.ts src/relayJwt.test.ts"
     }
   ]
 }

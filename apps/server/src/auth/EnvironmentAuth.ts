@@ -9,6 +9,7 @@ import {
   type AuthClientSession,
   type AuthCreatePairingCredentialInput,
   type AuthEnvironmentScope,
+  type EnvironmentVerifiedActor,
   type AuthPairingLink,
   type AuthPairingCredentialResult,
   type AuthSessionId,
@@ -17,6 +18,11 @@ import {
   type ServerAuthSessionMethod,
   type AuthWebSocketTicketResult,
 } from "@t3tools/contracts";
+import {
+  type ConnectCloudUserIdentity,
+  isConnectCloudUserSessionSubject,
+  LEGACY_CONNECT_SESSION_SUBJECT,
+} from "@t3tools/shared/connectAuth";
 import { encodeOAuthScope } from "@t3tools/shared/oauthScope";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
@@ -29,6 +35,7 @@ import * as Schema from "effect/Schema";
 import * as HttpServerRequest from "effect/unstable/http/HttpServerRequest";
 
 import * as EnvironmentAuthPolicy from "./EnvironmentAuthPolicy.ts";
+import * as AuldricConnectActorProvenance from "./AuldricConnectActorProvenance.ts";
 import * as PairingGrantStore from "./PairingGrantStore.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as SessionStore from "./SessionStore.ts";
@@ -65,6 +72,7 @@ export interface AuthenticatedSession {
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   readonly proofKeyThumbprint?: string;
   readonly expiresAt?: DateTime.DateTime;
+  readonly verifiedActor?: EnvironmentVerifiedActor;
 }
 
 const serverAuthInternalErrorContext = {
@@ -307,6 +315,15 @@ export class ServerAuthCloudMintJwtSigningError extends Schema.TaggedErrorClass<
   }
 }
 
+export class ServerAuthActorProvenanceError extends Schema.TaggedErrorClass<ServerAuthActorProvenanceError>()(
+  "ServerAuthActorProvenanceError",
+  { ...serverAuthInternalErrorContext },
+) {
+  override get message(): string {
+    return "Marketing actor provenance is unavailable.";
+  }
+}
+
 export const ServerAuthInternalError = Schema.Union([
   ServerAuthBootstrapCredentialValidationError,
   ServerAuthSessionCredentialValidationError,
@@ -330,6 +347,7 @@ export const ServerAuthInternalError = Schema.Union([
   ServerAuthCloudRelayIssuerMissingError,
   ServerAuthCloudHealthJwtSigningError,
   ServerAuthCloudMintJwtSigningError,
+  ServerAuthActorProvenanceError,
 ]);
 export type ServerAuthInternalError = typeof ServerAuthInternalError.Type;
 export const isServerAuthInternalError = Schema.is(ServerAuthInternalError);
@@ -489,6 +507,21 @@ export class EnvironmentAuth extends Context.Service<
     readonly issueStartupPairingUrl: (
       baseUrl: string,
     ) => Effect.Effect<string, ServerAuthInternalError>;
+    /** Native cloud lifecycle hooks; these never grant a client-visible actor claim. */
+    readonly establishVerifiedActorCloudLink: (
+      identity: ConnectCloudUserIdentity,
+    ) => Effect.Effect<void, ServerAuthInternalError>;
+    readonly invalidateVerifiedActorCloudLink: Effect.Effect<void, ServerAuthInternalError>;
+    readonly createVerifiedActorPairingLink: (input: {
+      readonly identity: ConnectCloudUserIdentity;
+      readonly proofKeyThumbprint: string;
+      readonly ttl: Duration.Duration;
+      readonly label: string;
+    }) => Effect.Effect<IssuedPairingLink, ServerAuthInternalError>;
+    /** Marketing adapters call this for every operation, including established sockets. */
+    readonly resolveVerifiedActor: (
+      sessionId: AuthSessionId,
+    ) => Effect.Effect<Option.Option<EnvironmentVerifiedActor>, ServerAuthInternalError>;
   }
 >()("t3/auth/EnvironmentAuth") {}
 
@@ -558,6 +591,7 @@ export const make = Effect.gen(function* () {
   const policy = yield* EnvironmentAuthPolicy.EnvironmentAuthPolicy;
   const bootstrapCredentials = yield* PairingGrantStore.PairingGrantStore;
   const sessions = yield* SessionStore.SessionStore;
+  const actorProvenance = yield* AuldricConnectActorProvenance.AuldricConnectActorProvenance;
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
   const crypto = yield* Crypto.Crypto;
   const descriptor = yield* policy.getDescriptor();
@@ -585,6 +619,7 @@ export const make = Effect.gen(function* () {
         scopes: session.scopes,
         ...(session.proofKeyThumbprint ? { proofKeyThumbprint: session.proofKeyThumbprint } : {}),
         ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
+        ...(session.verifiedActor ? { verifiedActor: session.verifiedActor } : {}),
       })),
       mapSessionVerificationErrors,
     );
@@ -783,7 +818,10 @@ export const make = Effect.gen(function* () {
         id: issued.id,
         credential: issued.credential,
         scopes: input?.scopes ?? AuthStandardClientScopes,
-        subject: input?.subject ?? "one-time-token",
+        subject:
+          input?.subject && isConnectCloudUserSessionSubject(input.subject)
+            ? LEGACY_CONNECT_SESSION_SUBJECT
+            : (input?.subject ?? "one-time-token"),
         ...(issued.label ? { label: issued.label } : {}),
         createdAt: DateTime.toUtc(createdAt),
         expiresAt: DateTime.toUtc(issued.expiresAt),
@@ -920,6 +958,35 @@ export const make = Effect.gen(function* () {
       Effect.withSpan("EnvironmentAuth.issueStartupPairingUrl"),
     );
 
+  const mapActorProvenanceError = (cause: unknown) => new ServerAuthActorProvenanceError({ cause });
+
+  const establishVerifiedActorCloudLink: EnvironmentAuth["Service"]["establishVerifiedActorCloudLink"] =
+    (identity) =>
+      actorProvenance.establishLink(identity).pipe(Effect.mapError(mapActorProvenanceError));
+
+  const invalidateVerifiedActorCloudLink: EnvironmentAuth["Service"]["invalidateVerifiedActorCloudLink"] =
+    actorProvenance.invalidateLink.pipe(Effect.mapError(mapActorProvenanceError));
+
+  const createVerifiedActorPairingLink: EnvironmentAuth["Service"]["createVerifiedActorPairingLink"] =
+    Effect.fn("EnvironmentAuth.createVerifiedActorPairingLink")((input) =>
+      actorProvenance
+        .withActiveCarrier(input.identity, (signedCarrier) =>
+          createPairingLink({
+            scopes: AuthStandardClientScopes,
+            subject: signedCarrier,
+            ttl: input.ttl,
+            label: input.label,
+            proofKeyThumbprint: input.proofKeyThumbprint,
+          }),
+        )
+        .pipe(Effect.mapError(mapActorProvenanceError)),
+    );
+
+  const resolveVerifiedActor: EnvironmentAuth["Service"]["resolveVerifiedActor"] = (sessionId) =>
+    sessions
+      .resolveVerifiedActor(sessionId)
+      .pipe(Effect.mapError((cause) => new ServerAuthSessionCredentialValidationError({ cause })));
+
   const issueWebSocketTicket: EnvironmentAuth["Service"]["issueWebSocketTicket"] = (session) =>
     sessions.issueWebSocketToken(session.sessionId).pipe(
       Effect.mapError((cause) => new ServerAuthWebSocketTokenIssueError({ cause })),
@@ -951,6 +1018,7 @@ export const make = Effect.gen(function* () {
               method: session.method,
               scopes: session.scopes,
               ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
+              ...(session.verifiedActor ? { verifiedActor: session.verifiedActor } : {}),
             })),
             mapSessionVerificationErrors,
           );
@@ -982,6 +1050,10 @@ export const make = Effect.gen(function* () {
     authenticateWebSocketUpgrade,
     issueWebSocketTicket,
     issueStartupPairingUrl,
+    establishVerifiedActorCloudLink,
+    invalidateVerifiedActorCloudLink,
+    createVerifiedActorPairingLink,
+    resolveVerifiedActor,
   });
 });
 

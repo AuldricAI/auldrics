@@ -31,17 +31,17 @@ machine-verifiable baseline.
 
 ## Capability status
 
-| Capability                                          | Owner    | Current status                                                 |
-| --------------------------------------------------- | -------- | -------------------------------------------------------------- |
-| Explicit `dev \| marketing` product-domain seam     | #4       | Boundary implemented; #21 UI pending                           |
-| Marketing identities and authorization              | #5, #6   | #5 storage boundary implemented; #6 server composition pending |
-| Canonical organization-owned Marketing persistence  | #8       | Store/read-back foundation implemented; composition pending    |
-| Bounded Marketing evidence context                  | #9       | Not implemented                                                |
-| Marketing continuity and immutable provenance       | #7, #11  | Not implemented                                                |
-| Day 0, Marketing Strategy, GTM, and typed artifacts | #18, #19 | Not implemented                                                |
-| Approved Marketing-to-Dev brief handoff             | #20      | Not implemented                                                |
-| In-product Marketing UI                             | #13      | Not implemented                                                |
-| Public Auldric information/access-state surface     | #27      | Static site; capabilities gated                                |
+| Capability                                          | Owner    | Current status                                                                 |
+| --------------------------------------------------- | -------- | ------------------------------------------------------------------------------ |
+| Explicit `dev \| marketing` product-domain seam     | #4       | Boundary implemented; #21 UI pending                                           |
+| Marketing identities and authorization              | #5, #6   | Storage and verified-actor seams implemented; role composition remains pending |
+| Canonical organization-owned Marketing persistence  | #8       | Store/read-back foundation implemented; composition pending                    |
+| Bounded Marketing evidence context                  | #9       | Not implemented                                                                |
+| Marketing continuity and immutable provenance       | #7, #11  | Not implemented                                                                |
+| Day 0, Marketing Strategy, GTM, and typed artifacts | #18, #19 | Not implemented                                                                |
+| Approved Marketing-to-Dev brief handoff             | #20      | Not implemented                                                                |
+| In-product Marketing UI                             | #13      | Not implemented                                                                |
+| Public Auldric information/access-state surface     | #27      | Static site; capabilities gated                                                |
 
 Do not turn a target contract, donor document, mock, generated view, or completed legacy PR into a
 current-state claim. Capability becomes current only after its owning issue supplies implementation,
