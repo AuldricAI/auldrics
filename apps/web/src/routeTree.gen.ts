@@ -14,6 +14,7 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as UsageRouteImport } from './routes/usage'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as PairRouteImport } from './routes/pair'
+import { Route as MarketingRouteImport } from './routes/marketing'
 import { Route as ConnectRouteImport } from './routes/connect'
 import { Route as ChatRouteImport } from './routes/_chat'
 import { Route as ChatIndexRouteImport } from './routes/_chat.index'
@@ -31,13 +32,9 @@ import { Route as SettingsProjectsProjectKeyRouteImport } from './routes/setting
 import { Route as ChatDraftDraftIdRouteImport } from './routes/_chat.draft.$draftId'
 import { Route as ChatEnvironmentIdThreadIdRouteImport } from './routes/_chat.$environmentId.$threadId'
 
-const MarketingLazyRouteImport = createFileRoute('/marketing')()
+const MarketingIndexLazyRouteImport = createFileRoute('/marketing/')()
+const MarketingSplatLazyRouteImport = createFileRoute('/marketing/$')()
 
-const MarketingLazyRoute = MarketingLazyRouteImport.update({
-  id: '/marketing',
-  path: '/marketing',
-  getParentRoute: () => rootRouteImport,
-} as any).lazy(() => import('./routes/marketing.lazy').then((d) => d.Route))
 const UsageRoute = UsageRouteImport.update({
   id: '/usage',
   path: '/usage',
@@ -53,6 +50,11 @@ const PairRoute = PairRouteImport.update({
   path: '/pair',
   getParentRoute: () => rootRouteImport,
 } as any)
+const MarketingRoute = MarketingRouteImport.update({
+  id: '/marketing',
+  path: '/marketing',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ConnectRoute = ConnectRouteImport.update({
   id: '/connect',
   path: '/connect',
@@ -62,11 +64,23 @@ const ChatRoute = ChatRouteImport.update({
   id: '/_chat',
   getParentRoute: () => rootRouteImport,
 } as any)
+const MarketingIndexLazyRoute = MarketingIndexLazyRouteImport.update({
+  id: '/',
+  path: '/',
+  getParentRoute: () => MarketingRoute,
+} as any).lazy(() =>
+  import('./routes/marketing.index.lazy').then((d) => d.Route),
+)
 const ChatIndexRoute = ChatIndexRouteImport.update({
   id: '/',
   path: '/',
   getParentRoute: () => ChatRoute,
 } as any)
+const MarketingSplatLazyRoute = MarketingSplatLazyRouteImport.update({
+  id: '/$',
+  path: '/$',
+  getParentRoute: () => MarketingRoute,
+} as any).lazy(() => import('./routes/marketing.$.lazy').then((d) => d.Route))
 const SettingsSourceControlRoute = SettingsSourceControlRouteImport.update({
   id: '/source-control',
   path: '/source-control',
@@ -138,10 +152,10 @@ const ChatEnvironmentIdThreadIdRoute =
 export interface FileRoutesByFullPath {
   '/': typeof ChatIndexRoute
   '/connect': typeof ConnectRoute
+  '/marketing': typeof MarketingRouteWithChildren
   '/pair': typeof PairRoute
   '/settings': typeof SettingsRouteWithChildren
   '/usage': typeof UsageRoute
-  '/marketing': typeof MarketingLazyRoute
   '/connect/callback': typeof ConnectCallbackRoute
   '/settings/appearance': typeof SettingsAppearanceRoute
   '/settings/archived': typeof SettingsArchivedRoute
@@ -152,6 +166,8 @@ export interface FileRoutesByFullPath {
   '/settings/projects': typeof SettingsProjectsRoute
   '/settings/providers': typeof SettingsProvidersRoute
   '/settings/source-control': typeof SettingsSourceControlRoute
+  '/marketing/$': typeof MarketingSplatLazyRoute
+  '/marketing/': typeof MarketingIndexLazyRoute
   '/$environmentId/$threadId': typeof ChatEnvironmentIdThreadIdRoute
   '/draft/$draftId': typeof ChatDraftDraftIdRoute
   '/settings/projects/$projectKey': typeof SettingsProjectsProjectKeyRoute
@@ -161,7 +177,6 @@ export interface FileRoutesByTo {
   '/pair': typeof PairRoute
   '/settings': typeof SettingsRouteWithChildren
   '/usage': typeof UsageRoute
-  '/marketing': typeof MarketingLazyRoute
   '/connect/callback': typeof ConnectCallbackRoute
   '/settings/appearance': typeof SettingsAppearanceRoute
   '/settings/archived': typeof SettingsArchivedRoute
@@ -172,7 +187,9 @@ export interface FileRoutesByTo {
   '/settings/projects': typeof SettingsProjectsRoute
   '/settings/providers': typeof SettingsProvidersRoute
   '/settings/source-control': typeof SettingsSourceControlRoute
+  '/marketing/$': typeof MarketingSplatLazyRoute
   '/': typeof ChatIndexRoute
+  '/marketing': typeof MarketingIndexLazyRoute
   '/$environmentId/$threadId': typeof ChatEnvironmentIdThreadIdRoute
   '/draft/$draftId': typeof ChatDraftDraftIdRoute
   '/settings/projects/$projectKey': typeof SettingsProjectsProjectKeyRoute
@@ -181,10 +198,10 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/_chat': typeof ChatRouteWithChildren
   '/connect': typeof ConnectRoute
+  '/marketing': typeof MarketingRouteWithChildren
   '/pair': typeof PairRoute
   '/settings': typeof SettingsRouteWithChildren
   '/usage': typeof UsageRoute
-  '/marketing': typeof MarketingLazyRoute
   '/connect_/callback': typeof ConnectCallbackRoute
   '/settings/appearance': typeof SettingsAppearanceRoute
   '/settings/archived': typeof SettingsArchivedRoute
@@ -195,7 +212,9 @@ export interface FileRoutesById {
   '/settings/projects': typeof SettingsProjectsRoute
   '/settings/providers': typeof SettingsProvidersRoute
   '/settings/source-control': typeof SettingsSourceControlRoute
+  '/marketing/$': typeof MarketingSplatLazyRoute
   '/_chat/': typeof ChatIndexRoute
+  '/marketing/': typeof MarketingIndexLazyRoute
   '/_chat/$environmentId/$threadId': typeof ChatEnvironmentIdThreadIdRoute
   '/_chat/draft/$draftId': typeof ChatDraftDraftIdRoute
   '/settings/projects_/$projectKey': typeof SettingsProjectsProjectKeyRoute
@@ -205,10 +224,10 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/connect'
+    | '/marketing'
     | '/pair'
     | '/settings'
     | '/usage'
-    | '/marketing'
     | '/connect/callback'
     | '/settings/appearance'
     | '/settings/archived'
@@ -219,6 +238,8 @@ export interface FileRouteTypes {
     | '/settings/projects'
     | '/settings/providers'
     | '/settings/source-control'
+    | '/marketing/$'
+    | '/marketing/'
     | '/$environmentId/$threadId'
     | '/draft/$draftId'
     | '/settings/projects/$projectKey'
@@ -228,7 +249,6 @@ export interface FileRouteTypes {
     | '/pair'
     | '/settings'
     | '/usage'
-    | '/marketing'
     | '/connect/callback'
     | '/settings/appearance'
     | '/settings/archived'
@@ -239,7 +259,9 @@ export interface FileRouteTypes {
     | '/settings/projects'
     | '/settings/providers'
     | '/settings/source-control'
+    | '/marketing/$'
     | '/'
+    | '/marketing'
     | '/$environmentId/$threadId'
     | '/draft/$draftId'
     | '/settings/projects/$projectKey'
@@ -247,10 +269,10 @@ export interface FileRouteTypes {
     | '__root__'
     | '/_chat'
     | '/connect'
+    | '/marketing'
     | '/pair'
     | '/settings'
     | '/usage'
-    | '/marketing'
     | '/connect_/callback'
     | '/settings/appearance'
     | '/settings/archived'
@@ -261,7 +283,9 @@ export interface FileRouteTypes {
     | '/settings/projects'
     | '/settings/providers'
     | '/settings/source-control'
+    | '/marketing/$'
     | '/_chat/'
+    | '/marketing/'
     | '/_chat/$environmentId/$threadId'
     | '/_chat/draft/$draftId'
     | '/settings/projects_/$projectKey'
@@ -270,22 +294,15 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   ChatRoute: typeof ChatRouteWithChildren
   ConnectRoute: typeof ConnectRoute
+  MarketingRoute: typeof MarketingRouteWithChildren
   PairRoute: typeof PairRoute
   SettingsRoute: typeof SettingsRouteWithChildren
   UsageRoute: typeof UsageRoute
-  MarketingLazyRoute: typeof MarketingLazyRoute
   ConnectCallbackRoute: typeof ConnectCallbackRoute
 }
 
 declare module '@tanstack/react-router' {
   interface FileRoutesByPath {
-    '/marketing': {
-      id: '/marketing'
-      path: '/marketing'
-      fullPath: '/marketing'
-      preLoaderRoute: typeof MarketingLazyRouteImport
-      parentRoute: typeof rootRouteImport
-    }
     '/usage': {
       id: '/usage'
       path: '/usage'
@@ -307,6 +324,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof PairRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/marketing': {
+      id: '/marketing'
+      path: '/marketing'
+      fullPath: '/marketing'
+      preLoaderRoute: typeof MarketingRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/connect': {
       id: '/connect'
       path: '/connect'
@@ -321,12 +345,26 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ChatRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/marketing/': {
+      id: '/marketing/'
+      path: '/'
+      fullPath: '/marketing/'
+      preLoaderRoute: typeof MarketingIndexLazyRouteImport
+      parentRoute: typeof MarketingRoute
+    }
     '/_chat/': {
       id: '/_chat/'
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof ChatIndexRouteImport
       parentRoute: typeof ChatRoute
+    }
+    '/marketing/$': {
+      id: '/marketing/$'
+      path: '/$'
+      fullPath: '/marketing/$'
+      preLoaderRoute: typeof MarketingSplatLazyRouteImport
+      parentRoute: typeof MarketingRoute
     }
     '/settings/source-control': {
       id: '/settings/source-control'
@@ -436,6 +474,20 @@ const ChatRouteChildren: ChatRouteChildren = {
 
 const ChatRouteWithChildren = ChatRoute._addFileChildren(ChatRouteChildren)
 
+interface MarketingRouteChildren {
+  MarketingSplatLazyRoute: typeof MarketingSplatLazyRoute
+  MarketingIndexLazyRoute: typeof MarketingIndexLazyRoute
+}
+
+const MarketingRouteChildren: MarketingRouteChildren = {
+  MarketingSplatLazyRoute: MarketingSplatLazyRoute,
+  MarketingIndexLazyRoute: MarketingIndexLazyRoute,
+}
+
+const MarketingRouteWithChildren = MarketingRoute._addFileChildren(
+  MarketingRouteChildren,
+)
+
 interface SettingsRouteChildren {
   SettingsAppearanceRoute: typeof SettingsAppearanceRoute
   SettingsArchivedRoute: typeof SettingsArchivedRoute
@@ -469,10 +521,10 @@ const SettingsRouteWithChildren = SettingsRoute._addFileChildren(
 const rootRouteChildren: RootRouteChildren = {
   ChatRoute: ChatRouteWithChildren,
   ConnectRoute: ConnectRoute,
+  MarketingRoute: MarketingRouteWithChildren,
   PairRoute: PairRoute,
   SettingsRoute: SettingsRouteWithChildren,
   UsageRoute: UsageRoute,
-  MarketingLazyRoute: MarketingLazyRoute,
   ConnectCallbackRoute: ConnectCallbackRoute,
 }
 export const routeTree = rootRouteImport
