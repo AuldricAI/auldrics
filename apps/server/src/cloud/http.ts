@@ -492,6 +492,10 @@ const applyCloudRelayConfig = Effect.fn("environment.cloud.applyRelayConfig")(fu
   } else {
     yield* dependencies.secrets.remove(CLOUD_ENDPOINT_RUNTIME_CONFIG);
   }
+  yield* dependencies.environmentAuth.establishVerifiedActorCloudLink({
+    issuer: normalizeRelayIssuer(payload.relayIssuer ?? payload.relayUrl),
+    subject: payload.cloudUserId,
+  });
   return { ok, endpointRuntimeStatus } satisfies EnvironmentCloudRelayConfigResult;
 });
 
@@ -788,6 +792,7 @@ const cloudUnlinkHandler = Effect.fn("environment.cloud.unlink")(
   function* (dependencies: CloudHttpDependencies) {
     yield* requireEnvironmentScope(AuthRelayWriteScope);
     const endpointRuntimeStatus = yield* dependencies.endpointRuntime.applyConfig(null);
+    yield* dependencies.environmentAuth.invalidateVerifiedActorCloudLink;
     yield* Effect.all(
       [
         dependencies.secrets.remove(CLOUD_LINKED_USER_ID),
@@ -803,6 +808,9 @@ const cloudUnlinkHandler = Effect.fn("environment.cloud.unlink")(
     yield* setCliDesiredCloudLink(false);
     return { ok: true, endpointRuntimeStatus } satisfies EnvironmentCloudRelayConfigResult;
   },
+  Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
+    failEnvironmentCloudInternalError(error.message)(error),
+  ),
   Effect.catchIf(
     ServerSecretStore.isSecretStoreError,
     failEnvironmentCloudInternalError("Could not remove environment relay configuration."),
@@ -1013,9 +1021,11 @@ const cloudMintCredentialHandler = Effect.fn("environment.cloud.mintCredential")
     }
 
     const keyPair = yield* getOrCreateEnvironmentKeyPairFromSecretStore(dependencies.secrets);
-    const issued = yield* dependencies.environmentAuth.createPairingLink({
-      scopes: AuthStandardClientScopes,
-      subject: "cloud-connect",
+    const issued = yield* dependencies.environmentAuth.createVerifiedActorPairingLink({
+      identity: {
+        issuer: normalizeRelayIssuer(relayIssuer),
+        subject: proof.sub,
+      },
       ttl: Duration.minutes(2),
       label: "T3 Connect connect",
       proofKeyThumbprint: proof.clientProofKeyThumbprint,

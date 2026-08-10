@@ -5,6 +5,10 @@ import {
   type AuthPairingLink,
   type ServerAuthBootstrapMethod,
 } from "@t3tools/contracts";
+import {
+  isConnectCloudUserSessionSubject,
+  LEGACY_CONNECT_SESSION_SUBJECT,
+} from "@t3tools/shared/connectAuth";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
@@ -19,6 +23,9 @@ import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
 import * as AuthPairingLinks from "../persistence/AuthPairingLinks.ts";
+
+const toPublicPairingSubject = (subject: string) =>
+  isConnectCloudUserSessionSubject(subject) ? LEGACY_CONNECT_SESSION_SUBJECT : subject;
 
 export interface BootstrapGrant {
   readonly method: ServerAuthBootstrapMethod;
@@ -342,7 +349,7 @@ export const make = Effect.gen(function* () {
               id: row.id,
               credential: row.credential,
               scopes: row.scopes,
-              subject: row.subject,
+              subject: toPublicPairingSubject(row.subject),
               label: row.label,
               createdAt: row.createdAt,
               expiresAt: row.expiresAt,
@@ -351,7 +358,7 @@ export const make = Effect.gen(function* () {
               id: row.id,
               credential: row.credential,
               scopes: row.scopes,
-              subject: row.subject,
+              subject: toPublicPairingSubject(row.subject),
               createdAt: row.createdAt,
               expiresAt: row.expiresAt,
             } satisfies AuthPairingLink),
@@ -416,7 +423,7 @@ export const make = Effect.gen(function* () {
           (cause) =>
             new PairingCredentialIssueError({
               pairingLinkId: id,
-              subject,
+              subject: toPublicPairingSubject(subject),
               ...(input?.label ? { label: input.label } : {}),
               cause,
             }),
@@ -426,7 +433,7 @@ export const make = Effect.gen(function* () {
       id,
       credential,
       scopes: input?.scopes ?? AuthStandardClientScopes,
-      subject: input?.subject ?? "one-time-token",
+      subject: toPublicPairingSubject(subject),
       ...(input?.label ? { label: input.label } : {}),
       createdAt: now,
       expiresAt,

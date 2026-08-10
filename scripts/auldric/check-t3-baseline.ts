@@ -57,6 +57,66 @@ const declaredBaselineTests = new Map<string, ReadonlyArray<DeclaredCommandStep>
       },
     ],
   ],
+  [
+    "pnpm --dir apps/server test src/auth/auldric-verified-actor.test.ts src/auth/EnvironmentAuth.test.ts src/auth/SessionStore.test.ts",
+    [
+      {
+        command: "pnpm",
+        args: [
+          "--dir",
+          "apps/server",
+          "test",
+          "src/auth/auldric-verified-actor.test.ts",
+          "src/auth/EnvironmentAuth.test.ts",
+          "src/auth/SessionStore.test.ts",
+        ],
+        shell: false,
+      },
+    ],
+  ],
+  [
+    "pnpm --dir apps/server test src/server.test.ts -t 'serves the documented T3 Connect mint credential endpoint'",
+    [
+      {
+        command: "pnpm",
+        args: [
+          "--dir",
+          "apps/server",
+          "test",
+          "src/server.test.ts",
+          "-t",
+          "serves the documented T3 Connect mint credential endpoint",
+        ],
+        shell: false,
+      },
+    ],
+  ],
+  [
+    "pnpm --dir packages/contracts typecheck",
+    [
+      {
+        command: "pnpm",
+        args: ["--dir", "packages/contracts", "typecheck"],
+        shell: false,
+      },
+    ],
+  ],
+  [
+    "pnpm --dir packages/shared test src/auldric-connect-actor-provenance.test.ts src/relayJwt.test.ts",
+    [
+      {
+        command: "pnpm",
+        args: [
+          "--dir",
+          "packages/shared",
+          "test",
+          "src/auldric-connect-actor-provenance.test.ts",
+          "src/relayJwt.test.ts",
+        ],
+        shell: false,
+      },
+    ],
+  ],
 ]);
 
 type JsonRecord = Record<string, unknown>;
@@ -99,10 +159,16 @@ interface SharedCoreAllowlistEntry {
   readonly reason: string;
   readonly contentSha256: string;
   readonly expiresOn: string;
-  readonly upstream: {
-    readonly status: "related" | "proposed" | "accepted" | "rejected";
-    readonly url: string;
-  };
+  readonly upstream:
+    | {
+        readonly status: "pending";
+        readonly blocking: true;
+        readonly proposal: string;
+      }
+    | {
+        readonly status: "related" | "proposed" | "accepted" | "rejected";
+        readonly url: string;
+      };
   readonly test: string;
 }
 
@@ -350,22 +416,42 @@ function loadAllowlist(
     const expiresOn = parseDate(entry.expiresOn, `${label}.expiresOn`);
     const upstream = requireRecord(entry.upstream, `${label}.upstream`);
     const status = requireString(upstream.status, `${label}.upstream.status`);
-    if (
-      status !== "related" &&
-      status !== "proposed" &&
-      status !== "accepted" &&
-      status !== "rejected"
-    ) {
-      throw new BaselineConfigurationError(
-        `${label}.upstream.status must be related, proposed, accepted, or rejected`,
-      );
-    }
-    const upstreamUrl = requireString(upstream.url, `${label}.upstream.url`);
-    if (!/^https:\/\/github\.com\/pingdotgg\/t3code\/(issues|pull)\/\d+$/.test(upstreamUrl)) {
-      throw new BaselineConfigurationError(
-        `${label}.upstream.url must link to a pingdotgg/t3code issue or pull request`,
-      );
-    }
+    const parsedUpstream: SharedCoreAllowlistEntry["upstream"] = (() => {
+      if (status === "pending") {
+        if (upstream.blocking !== true) {
+          throw new BaselineConfigurationError(
+            `${label}.upstream.blocking must be true while a proposal is pending permission`,
+          );
+        }
+        if (upstream.url !== undefined) {
+          throw new BaselineConfigurationError(
+            `${label}.upstream.url must be absent until the pending proposal is actually opened`,
+          );
+        }
+        return {
+          status,
+          blocking: true,
+          proposal: requireString(upstream.proposal, `${label}.upstream.proposal`),
+        };
+      }
+      if (
+        status !== "related" &&
+        status !== "proposed" &&
+        status !== "accepted" &&
+        status !== "rejected"
+      ) {
+        throw new BaselineConfigurationError(
+          `${label}.upstream.status must be pending, related, proposed, accepted, or rejected`,
+        );
+      }
+      const upstreamUrl = requireString(upstream.url, `${label}.upstream.url`);
+      if (!/^https:\/\/github\.com\/pingdotgg\/t3code\/(issues|pull)\/\d+$/.test(upstreamUrl)) {
+        throw new BaselineConfigurationError(
+          `${label}.upstream.url must link to a pingdotgg/t3code issue or pull request`,
+        );
+      }
+      return { status, url: upstreamUrl };
+    })();
     const test = requireString(entry.test, `${label}.test`);
     if (!declaredBaselineTests.has(test)) {
       throw new BaselineConfigurationError(
@@ -384,7 +470,7 @@ function loadAllowlist(
       reason,
       contentSha256,
       expiresOn,
-      upstream: { status, url: upstreamUrl },
+      upstream: parsedUpstream,
       test,
     });
   }
@@ -511,11 +597,7 @@ function classifyChange(
   if (
     change.paths.every((path) => {
       const entry = allowlist.get(path);
-      return (
-        baselinePaths.has(path) &&
-        entry !== undefined &&
-        releaseContentSha256.get(path) === entry.contentSha256
-      );
+      return entry !== undefined && releaseContentSha256.get(path) === entry.contentSha256;
     })
   ) {
     return { ...change, category: "temporary-shared-core-seam" };
@@ -701,11 +783,6 @@ export function inspectBaseline(options: InspectOptions): BaselineReport {
     );
   }
   for (const entry of allowlist.values()) {
-    if (!baselinePaths.has(entry.path)) {
-      throw new BaselineConfigurationError(
-        `${config.classification.sharedCoreAllowlist} lists ${entry.path}, but it is not T3-owned at the baseline`,
-      );
-    }
     if (
       generatedDistributionPaths.has(entry.path) ||
       permanentGovernancePaths.has(entry.path) ||
@@ -713,6 +790,11 @@ export function inspectBaseline(options: InspectOptions): BaselineReport {
     ) {
       throw new BaselineConfigurationError(
         `${config.classification.sharedCoreAllowlist} duplicates another classification for ${entry.path}`,
+      );
+    }
+    if (config.classification.additiveMarketingRoots.some((root) => entry.path.startsWith(root))) {
+      throw new BaselineConfigurationError(
+        `${config.classification.sharedCoreAllowlist} overlaps an additive Marketing root for ${entry.path}`,
       );
     }
     const content = runGit(repoRoot, ["show", `${release}:${entry.path}`]);

@@ -3,12 +3,20 @@ import type {
   AuthClientMetadataDeviceType,
   AuthClientPresentationMetadata,
 } from "@t3tools/contracts";
+import {
+  type ConnectCloudActorCarrier,
+  encodeConnectCloudUserSessionSubject,
+  parseConnectCloudUserSessionSubject,
+} from "@t3tools/shared/connectAuth";
 import type * as HttpServerRequest from "effect/unstable/http/HttpServerRequest";
 import * as NodeCrypto from "node:crypto";
 import * as Encoding from "effect/Encoding";
 import * as Result from "effect/Result";
 
 const SESSION_COOKIE_NAME = "t3_session";
+const CONNECT_ACTOR_SUBJECT_SIGNATURE_SEPARATOR = ".";
+
+export const CONNECT_ACTOR_SUBJECT_SIGNING_SECRET_NAME = "connect-actor-subject-signing-key";
 
 /**
  * Cookies are scoped by host but *not* by port, so any two servers that can be
@@ -87,6 +95,37 @@ export function timingSafeEqualBase64Url(left: string, right: string): boolean {
     return false;
   }
   return NodeCrypto.timingSafeEqual(leftBuffer, rightBuffer);
+}
+
+export function signConnectCloudUserSessionSubject(
+  carrier: ConnectCloudActorCarrier,
+  secret: Uint8Array,
+): string {
+  const payload = encodeConnectCloudUserSessionSubject(carrier);
+  return `${payload}${CONNECT_ACTOR_SUBJECT_SIGNATURE_SEPARATOR}${signPayload(payload, secret)}`;
+}
+
+/**
+ * Validates the server-only provenance signature before returning the actor's
+ * normalized relay issuer and subject. Callers must key identities by both.
+ * Callers must never authorize from the namespaced payload alone.
+ */
+export function verifyConnectCloudUserSessionSubject(
+  subject: string,
+  secret: Uint8Array,
+): ConnectCloudActorCarrier | null {
+  const separatorIndex = subject.lastIndexOf(CONNECT_ACTOR_SUBJECT_SIGNATURE_SEPARATOR);
+  if (separatorIndex <= 0 || separatorIndex === subject.length - 1) {
+    return null;
+  }
+  const payload = subject.slice(0, separatorIndex);
+  const signature = subject.slice(separatorIndex + 1);
+  const identity = parseConnectCloudUserSessionSubject(payload);
+  if (identity === null) {
+    return null;
+  }
+  const expectedSignature = signPayload(payload, secret);
+  return timingSafeEqualBase64Url(signature, expectedSignature) ? identity : null;
 }
 
 function normalizeNonEmptyString(value: string | null | undefined): string | undefined {

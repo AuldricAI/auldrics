@@ -27,13 +27,14 @@ connection, remote, shell, Git, preview, CI, or release implementation.
 4. [Marketing data and evidence](./03-marketing-data-and-evidence.md)
 5. [Marketing workflows and artifacts](./04-marketing-workflows-and-artifacts.md)
 6. [Marketing review and claims](./05-marketing-review-and-claims.md)
-7. [Capabilities and boundaries](./08-capabilities-and-boundaries.md)
-8. [Marketing agent contract](./09-agent-operating-contract.md)
-9. [Legacy donor inventory decision](./10-legacy-donor-inventory.md)
-10. [Marketing shell design proposal](./11-marketing-shell-design-proposal.md)
-11. [Public surface](./12-public-surface.md)
-12. [Architecture](../auldric-architecture.md)
-13. [Launch readiness](../auldric-launch-readiness.md)
+7. [Verified T3 actor seam](./06-verified-actor-seam.md)
+8. [Capabilities and boundaries](./08-capabilities-and-boundaries.md)
+9. [Marketing agent contract](./09-agent-operating-contract.md)
+10. [Legacy donor inventory decision](./10-legacy-donor-inventory.md)
+11. [Marketing shell design proposal](./11-marketing-shell-design-proposal.md)
+12. [Public surface](./12-public-surface.md)
+13. [Architecture](../auldric-architecture.md)
+14. [Launch readiness](../auldric-launch-readiness.md)
 
 The [legacy runtime archive index](../_archive/auldric-runtime/README.md) is provenance only. It is
 not part of this reading order and must not steer implementation.

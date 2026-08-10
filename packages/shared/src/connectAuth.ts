@@ -1,8 +1,12 @@
 import { readHashParams } from "./remote.ts";
+import { normalizeSecureRelayUrl } from "./relayUrl.ts";
 
 const CONNECT_AUTH_STATE_PARAM = "state";
 const CONNECT_AUTH_CHALLENGE_PARAM = "challenge";
 const CONNECT_AUTH_CODE_SEPARATOR = ".";
+const CONNECT_CLOUD_USER_SESSION_SUBJECT_PREFIX = "t3-connect:cloud-user:v2:";
+
+export const LEGACY_CONNECT_SESSION_SUBJECT = "cloud-connect";
 
 const CONNECT_AUTHORIZE_PATH = "/connect";
 const CONNECT_CALLBACK_PATH = "/connect/callback";
@@ -19,6 +23,88 @@ export const DEFAULT_HOSTED_APP_URL = "https://app.t3.codes";
  * token exchange; keep both sides on this single definition.
  */
 export const CONNECT_OAUTH_SCOPES = ["openid", "profile", "email"] as const;
+
+function encodeConnectCloudIdentityComponent(value: string): string {
+  return encodeURIComponent(value).replaceAll(".", "%2E");
+}
+
+export interface ConnectCloudUserIdentity {
+  readonly issuer: string;
+  readonly subject: string;
+}
+
+export interface ConnectCloudActorCarrier extends ConnectCloudUserIdentity {
+  readonly linkGeneration: string;
+}
+
+/** Canonical identity namespace used by Marketing actor provenance. */
+export function normalizeConnectCloudIssuer(value: string): string | null {
+  return normalizeSecureRelayUrl(value);
+}
+
+/** Classification only; authorization still requires the environment signature. */
+export function isConnectCloudUserSessionSubject(subject: string): boolean {
+  return subject.startsWith(CONNECT_CLOUD_USER_SESSION_SUBJECT_PREFIX);
+}
+
+/**
+ * Carries relay-verified identity through the proof-bound Connect exchange
+ * without creating a second identity system. This is only the canonical
+ * payload; the environment signs it before creating the private session actor.
+ */
+export function encodeConnectCloudUserSessionSubject(carrier: ConnectCloudActorCarrier): string {
+  const issuer = normalizeConnectCloudIssuer(carrier.issuer);
+  if (
+    issuer === null ||
+    carrier.subject.length === 0 ||
+    carrier.subject.trim() !== carrier.subject ||
+    carrier.linkGeneration.length === 0 ||
+    carrier.linkGeneration.trim() !== carrier.linkGeneration
+  ) {
+    throw new TypeError("T3 Connect actor carrier must contain canonical non-empty values.");
+  }
+  return `${CONNECT_CLOUD_USER_SESSION_SUBJECT_PREFIX}${encodeConnectCloudIdentityComponent(issuer)}.${encodeConnectCloudIdentityComponent(carrier.subject)}.${encodeConnectCloudIdentityComponent(carrier.linkGeneration)}`;
+}
+
+export function parseConnectCloudUserSessionSubject(
+  sessionSubject: string,
+): ConnectCloudActorCarrier | null {
+  if (!sessionSubject.startsWith(CONNECT_CLOUD_USER_SESSION_SUBJECT_PREFIX)) {
+    return null;
+  }
+  const encoded = sessionSubject.slice(CONNECT_CLOUD_USER_SESSION_SUBJECT_PREFIX.length);
+  const firstSeparatorIndex = encoded.indexOf(".");
+  const secondSeparatorIndex = encoded.indexOf(".", firstSeparatorIndex + 1);
+  if (
+    firstSeparatorIndex <= 0 ||
+    secondSeparatorIndex <= firstSeparatorIndex + 1 ||
+    secondSeparatorIndex === encoded.length - 1 ||
+    encoded.indexOf(".", secondSeparatorIndex + 1) !== -1
+  ) {
+    return null;
+  }
+  const encodedIssuer = encoded.slice(0, firstSeparatorIndex);
+  const encodedSubject = encoded.slice(firstSeparatorIndex + 1, secondSeparatorIndex);
+  const encodedLinkGeneration = encoded.slice(secondSeparatorIndex + 1);
+  try {
+    const issuer = decodeURIComponent(encodedIssuer);
+    const subject = decodeURIComponent(encodedSubject);
+    const linkGeneration = decodeURIComponent(encodedLinkGeneration);
+    const normalizedIssuer = normalizeConnectCloudIssuer(issuer);
+    return normalizedIssuer === issuer &&
+      subject.length > 0 &&
+      subject.trim() === subject &&
+      linkGeneration.length > 0 &&
+      linkGeneration.trim() === linkGeneration &&
+      encodeConnectCloudIdentityComponent(issuer) === encodedIssuer &&
+      encodeConnectCloudIdentityComponent(subject) === encodedSubject &&
+      encodeConnectCloudIdentityComponent(linkGeneration) === encodedLinkGeneration
+      ? { issuer, subject, linkGeneration }
+      : null;
+  } catch {
+    return null;
+  }
+}
 
 export interface ConnectAuthorizeRequest {
   readonly state: string;
