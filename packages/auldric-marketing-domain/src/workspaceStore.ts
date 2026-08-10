@@ -26,6 +26,8 @@ import {
   type MarketingOrganizationId,
   type MarketingReferenceTarget,
   type MarketingT3ReferenceBindingId,
+  MarketingWorkspaceRole,
+  type MarketingWorkspaceRole as MarketingWorkspaceRoleType,
   type MarketingWorkspaceSelection,
   T3ActorIssuer,
   type T3ActorIssuer as T3ActorIssuerType,
@@ -33,12 +35,19 @@ import {
   type T3ActorSubject as T3ActorSubjectType,
 } from "./identity.ts";
 
-const CONTROL_SCHEMA_VERSION = 1;
-const ORGANIZATION_SCHEMA_VERSION = 2;
+const CONTROL_SCHEMA_VERSION = 2;
+const ORGANIZATION_SCHEMA_VERSION = 3;
 const CONTROL_DATABASE_FILENAME = "control.sqlite";
 const ORGANIZATION_DATABASE_FILENAME = "workspace.sqlite";
 const decodeT3ActorIssuer = Schema.decodeUnknownSync(T3ActorIssuer);
 const decodeT3ActorSubject = Schema.decodeUnknownSync(T3ActorSubject);
+const decodeMembershipRow = Schema.decodeUnknownSync(
+  Schema.Struct({
+    status: Schema.Literals(["active", "revoked"]),
+    role: MarketingWorkspaceRole,
+  }),
+);
+const decodeMarketingWorkspaceRole = Schema.decodeUnknownEffect(MarketingWorkspaceRole);
 
 type WorkspaceStoreDomainError =
   | MarketingActorResolutionError
@@ -67,9 +76,25 @@ export type MarketingWorkspacePermission = typeof MarketingWorkspacePermission.T
 export interface MarketingWorkspaceAuthorizationRequirement {
   readonly permission: MarketingWorkspacePermission;
   readonly selection: MarketingWorkspaceSelection;
+  /** Present only when a trusted invitation grants a role to the joining actor. */
+  readonly requestedRole?: MarketingWorkspaceRoleType;
   readonly targetMarketingActorId?: MarketingActorId;
   readonly bindingId?: MarketingT3ReferenceBindingId;
 }
+
+export type MarketingRoleAdministrationRequirement =
+  | {
+      readonly operation: "assign-membership-role";
+      readonly selection: MarketingWorkspaceSelection;
+      readonly targetMarketingActorId: MarketingActorId;
+      readonly role: MarketingWorkspaceRoleType;
+    }
+  | {
+      readonly operation: "recover-legacy-approver";
+      readonly selection: MarketingWorkspaceSelection;
+      readonly targetMarketingActorId: MarketingActorId;
+      readonly role: "approver";
+    };
 
 /**
  * Canonical identity returned only by the server composition adapter after it accepts a
@@ -92,6 +117,11 @@ export interface OrganizationWorkspaceStoreConfig<RequestAuthority> {
     requestAuthority: RequestAuthority,
     requirement: MarketingWorkspaceAuthorizationRequirement,
   ) => Effect.Effect<MarketingAuthorizedActorIdentity, MarketingActorResolutionError>;
+  /** Separate from #5's fixed lifecycle permission vocabulary. */
+  readonly authorizeRoleAdministration: (
+    requestAuthority: RequestAuthority,
+    requirement: MarketingRoleAdministrationRequirement,
+  ) => Effect.Effect<MarketingAuthorizedActorIdentity, MarketingActorResolutionError>;
 }
 
 export interface BootstrapOrganizationWorkspaceInput<RequestAuthority> {
@@ -106,6 +136,8 @@ export type BackfillOrganizationWorkspaceInput<RequestAuthority> =
 export interface JoinOrganizationWorkspaceInput<RequestAuthority> {
   readonly requestAuthority: RequestAuthority;
   readonly selection: MarketingWorkspaceSelection;
+  /** The injected authority must validate this against its trusted invitation capability. */
+  readonly role?: MarketingWorkspaceRoleType;
 }
 
 export interface MarketingWorkspaceResolutionInput<RequestAuthority> {
@@ -115,14 +147,22 @@ export interface MarketingWorkspaceResolutionInput<RequestAuthority> {
 
 export interface OrganizationWorkspaceBinding {
   readonly marketingActorId: MarketingActorId;
+  readonly marketingRole: MarketingWorkspaceRoleType;
   readonly selection: MarketingWorkspaceSelection;
   readonly databaseKey: string;
   readonly state: "active";
   readonly origin: "managed" | "backfilled";
 }
 
+export interface MarketingMembershipRoleBinding {
+  readonly marketingActorId: MarketingActorId;
+  readonly marketingRole: MarketingWorkspaceRoleType;
+  readonly selection: MarketingWorkspaceSelection;
+}
+
 export interface ResolvedOrganizationWorkspaceDatabase {
   readonly marketingActorId: MarketingActorId;
+  readonly marketingRole: MarketingWorkspaceRoleType;
   readonly selection: MarketingWorkspaceSelection;
   readonly databaseKey: string;
   readonly databasePath: string;
@@ -149,6 +189,18 @@ export interface OrganizationWorkspaceStore<RequestAuthority> {
     readonly selection: MarketingWorkspaceSelection;
     readonly targetMarketingActorId: MarketingActorId;
   }) => Effect.Effect<boolean, OrganizationWorkspaceStoreError>;
+  readonly assignMembershipRole: (input: {
+    readonly requestAuthority: RequestAuthority;
+    readonly selection: MarketingWorkspaceSelection;
+    readonly targetMarketingActorId: MarketingActorId;
+    readonly role: MarketingWorkspaceRoleType;
+  }) => Effect.Effect<MarketingMembershipRoleBinding, OrganizationWorkspaceStoreError>;
+  /** Requires a distinct trusted server recovery capability and only works with zero approvers. */
+  readonly recoverLegacyApprover: (input: {
+    readonly requestAuthority: RequestAuthority;
+    readonly selection: MarketingWorkspaceSelection;
+    readonly targetMarketingActorId: MarketingActorId;
+  }) => Effect.Effect<MarketingMembershipRoleBinding, OrganizationWorkspaceStoreError>;
   /** Recovery-only operation for provisioning that never reached active state. */
   readonly rollbackProvisioning: (input: {
     readonly requestAuthority: RequestAuthority;
@@ -185,6 +237,7 @@ interface ActorRow {
 
 interface MembershipRow {
   readonly status: "active" | "revoked";
+  readonly role: MarketingWorkspaceRoleType;
 }
 
 interface WorkspaceRow {
@@ -399,7 +452,7 @@ function verifyControlSchemaV1(database: NodeSqlite.DatabaseSync): void {
   const versions = database
     .prepare("SELECT version FROM auldric_control_schema_migrations ORDER BY version")
     .all() as unknown as ReadonlyArray<SchemaVersionRow>;
-  if (versions.length !== 1 || versions[0]?.version !== CONTROL_SCHEMA_VERSION) {
+  if (versions.length !== 1 || versions[0]?.version !== 1) {
     throw new Error("control database migration history is not exactly schema v1");
   }
 }
@@ -499,17 +552,142 @@ function createControlSchemaV1(database: NodeSqlite.DatabaseSync): void {
     `);
     database
       .prepare("INSERT INTO auldric_control_schema_migrations(version, applied_at) VALUES (?, ?)")
-      .run(CONTROL_SCHEMA_VERSION, "schema-v1");
+      .run(1, "schema-v1");
     verifyControlSchemaV1(database);
+  });
+}
+
+const controlSchemaV2Columns = {
+  ...controlSchemaV1Columns,
+  marketing_organization_memberships: [
+    "organization_id",
+    "marketing_actor_id",
+    "status",
+    "bound_at",
+    "revoked_at",
+    "role",
+  ],
+} as const;
+
+const controlMembershipSchemaV2Sql = `
+  CREATE TABLE marketing_organization_memberships (
+    organization_id TEXT NOT NULL REFERENCES marketing_organizations(id),
+    marketing_actor_id TEXT NOT NULL REFERENCES marketing_actors(id),
+    status TEXT NOT NULL CHECK (status IN ('active', 'revoked')),
+    bound_at TEXT NOT NULL,
+    revoked_at TEXT,
+    role TEXT NOT NULL CHECK (role IN ('viewer', 'editor', 'reviewer', 'approver')),
+    PRIMARY KEY (organization_id, marketing_actor_id)
+  )
+`;
+
+function normalizeControlSchemaSql(sql: string): string {
+  return sql
+    .trim()
+    .replace(/\s+/gu, " ")
+    .replace(/\s*([(),])\s*/gu, "$1")
+    .replace(/;$/u, "")
+    .toLowerCase();
+}
+
+function verifyControlSchemaV2(database: NodeSqlite.DatabaseSync): void {
+  const expectedTables = Object.keys(controlSchemaV2Columns).sort();
+  const actualTables = userTableNames(database);
+  if (expectedTables.some((table) => !actualTables.includes(table))) {
+    throw new Error("control database has a partial or unidentified schema");
+  }
+  for (const [table, columns] of Object.entries(controlSchemaV2Columns)) {
+    if (!hasExactRequiredColumns(database, table, columns)) {
+      throw new Error(`control database table ${table} does not match schema v2`);
+    }
+  }
+  const membershipSchema = database
+    .prepare(
+      `SELECT sql FROM sqlite_schema
+       WHERE type = 'table' AND name = 'marketing_organization_memberships'`,
+    )
+    .get() as unknown as { readonly sql: string } | undefined;
+  if (
+    membershipSchema === undefined ||
+    normalizeControlSchemaSql(membershipSchema.sql) !==
+      normalizeControlSchemaSql(controlMembershipSchemaV2Sql)
+  ) {
+    throw new Error("control database membership table does not match exact schema v2");
+  }
+  const membershipOverlays = database
+    .prepare(
+      `SELECT name FROM sqlite_schema
+       WHERE type IN ('trigger', 'view')
+         AND (
+           tbl_name = 'marketing_organization_memberships'
+           OR lower(COALESCE(sql, '')) LIKE '%marketing_organization_memberships%'
+         )`,
+    )
+    .all() as unknown as ReadonlyArray<{ readonly name: string }>;
+  if (membershipOverlays.length > 0) {
+    throw new Error("control database membership schema has an unauthorized trigger or view");
+  }
+  const versions = database
+    .prepare("SELECT version FROM auldric_control_schema_migrations ORDER BY version")
+    .all() as unknown as ReadonlyArray<SchemaVersionRow>;
+  if (
+    versions.length !== CONTROL_SCHEMA_VERSION ||
+    versions.some((row, index) => row.version !== index + 1)
+  ) {
+    throw new Error("control database migration history is not exactly schema v2");
+  }
+}
+
+function migrateControlSchemaV1ToV2(database: NodeSqlite.DatabaseSync): void {
+  runTransaction(database, () => {
+    verifyControlSchemaV1(database);
+    database.exec(`
+      ALTER TABLE marketing_organization_memberships
+      RENAME TO marketing_organization_memberships_v1;
+
+      ${controlMembershipSchemaV2Sql};
+
+      INSERT INTO marketing_organization_memberships(
+        organization_id, marketing_actor_id, status, bound_at, revoked_at, role
+      )
+      SELECT organization_id, marketing_actor_id, status, bound_at, revoked_at, 'viewer'
+      FROM marketing_organization_memberships_v1;
+
+      DROP TABLE marketing_organization_memberships_v1;
+    `);
+    database
+      .prepare("INSERT INTO auldric_control_schema_migrations(version, applied_at) VALUES (?, ?)")
+      .run(2, "schema-v2-marketing-roles");
+    verifyControlSchemaV2(database);
   });
 }
 
 function migrateControlDatabase(database: NodeSqlite.DatabaseSync): void {
   if (userTableNames(database).length === 0) {
     createControlSchemaV1(database);
+  }
+  const versions = database
+    .prepare("SELECT version FROM auldric_control_schema_migrations ORDER BY version")
+    .all() as unknown as ReadonlyArray<SchemaVersionRow>;
+  if (versions.length === 1 && versions[0]?.version === 1) {
+    migrateControlSchemaV1ToV2(database);
     return;
   }
-  verifyControlSchemaV1(database);
+  verifyControlSchemaV2(database);
+}
+
+function readMembership(
+  database: NodeSqlite.DatabaseSync,
+  organizationId: string,
+  marketingActorId: string,
+): MembershipRow | undefined {
+  const row = database
+    .prepare(
+      `SELECT status, role FROM marketing_organization_memberships
+       WHERE organization_id = ? AND marketing_actor_id = ?`,
+    )
+    .get(organizationId, marketingActorId);
+  return row === undefined ? undefined : decodeMembershipRow(row);
 }
 
 function readT3ReferenceRow(
@@ -741,6 +919,23 @@ const organizationSchemaV2Triggers = [
   "auldric_canonical_revisions_immutable_update",
 ] as const;
 
+const organizationSchemaV3Columns = {
+  ...organizationSchemaV2Columns,
+  auldric_canonical_role_receipts: [
+    "revision_id",
+    "actor_id",
+    "actor_role",
+    "operation",
+    "created_at",
+  ],
+} as const;
+
+const organizationSchemaV3Triggers = [
+  ...organizationSchemaV2Triggers,
+  "auldric_canonical_role_receipts_immutable_delete",
+  "auldric_canonical_role_receipts_immutable_update",
+] as const;
+
 interface SqliteSchemaDefinitionRow {
   readonly type: string;
   readonly name: string;
@@ -768,17 +963,33 @@ function canonicalSchemaDefinitions(
   ).map((row) => ({ ...row, sql: normalizeSchemaSql(row.sql) }));
 }
 
-let expectedCanonicalSchemaDefinitions: ReadonlyArray<SqliteSchemaDefinitionRow> | undefined;
+let expectedCanonicalSchemaDefinitionsV2: ReadonlyArray<SqliteSchemaDefinitionRow> | undefined;
+let expectedCanonicalSchemaDefinitionsV3: ReadonlyArray<SqliteSchemaDefinitionRow> | undefined;
 
-function getExpectedCanonicalSchemaDefinitions(): ReadonlyArray<SqliteSchemaDefinitionRow> {
-  if (expectedCanonicalSchemaDefinitions !== undefined) {
-    return expectedCanonicalSchemaDefinitions;
+function getExpectedCanonicalSchemaDefinitionsV2(): ReadonlyArray<SqliteSchemaDefinitionRow> {
+  if (expectedCanonicalSchemaDefinitionsV2 !== undefined) {
+    return expectedCanonicalSchemaDefinitionsV2;
   }
   const database = new NodeSqlite.DatabaseSync(":memory:");
   try {
     createOrganizationSchemaV2Objects(database);
-    expectedCanonicalSchemaDefinitions = canonicalSchemaDefinitions(database);
-    return expectedCanonicalSchemaDefinitions;
+    expectedCanonicalSchemaDefinitionsV2 = canonicalSchemaDefinitions(database);
+    return expectedCanonicalSchemaDefinitionsV2;
+  } finally {
+    database.close();
+  }
+}
+
+function getExpectedCanonicalSchemaDefinitionsV3(): ReadonlyArray<SqliteSchemaDefinitionRow> {
+  if (expectedCanonicalSchemaDefinitionsV3 !== undefined) {
+    return expectedCanonicalSchemaDefinitionsV3;
+  }
+  const database = new NodeSqlite.DatabaseSync(":memory:");
+  try {
+    createOrganizationSchemaV2Objects(database);
+    createOrganizationSchemaV3Objects(database);
+    expectedCanonicalSchemaDefinitionsV3 = canonicalSchemaDefinitions(database);
+    return expectedCanonicalSchemaDefinitionsV3;
   } finally {
     database.close();
   }
@@ -809,7 +1020,7 @@ function verifyOrganizationSchemaV2(database: NodeSqlite.DatabaseSync): void {
     });
   }
   const actualDefinitions = canonicalSchemaDefinitions(database);
-  const expectedDefinitions = getExpectedCanonicalSchemaDefinitions();
+  const expectedDefinitions = getExpectedCanonicalSchemaDefinitionsV2();
   if (
     actualDefinitions.length !== expectedDefinitions.length ||
     actualDefinitions.some((definition, index) => {
@@ -830,10 +1041,7 @@ function verifyOrganizationSchemaV2(database: NodeSqlite.DatabaseSync): void {
   const versions = database
     .prepare("SELECT version FROM auldric_organization_schema_migrations ORDER BY version")
     .all() as unknown as ReadonlyArray<SchemaVersionRow>;
-  if (
-    versions.length !== ORGANIZATION_SCHEMA_VERSION ||
-    versions.some((row, index) => row.version !== index + 1)
-  ) {
+  if (versions.length !== 2 || versions.some((row, index) => row.version !== index + 1)) {
     throw new MarketingWorkspaceUnavailableError({
       reason: "workspace_database_schema_stale",
     });
@@ -1038,6 +1246,88 @@ function createOrganizationSchemaV2Objects(database: NodeSqlite.DatabaseSync): v
   `);
 }
 
+function createOrganizationSchemaV3Objects(database: NodeSqlite.DatabaseSync): void {
+  database.exec(`
+    CREATE TABLE auldric_canonical_role_receipts (
+      revision_id TEXT PRIMARY KEY REFERENCES auldric_canonical_revisions(revision_id),
+      actor_id TEXT NOT NULL,
+      actor_role TEXT NOT NULL CHECK (
+        actor_role IN ('viewer', 'editor', 'reviewer', 'approver', 'legacy-unrecorded')
+      ),
+      operation TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TRIGGER auldric_canonical_role_receipts_immutable_update
+    BEFORE UPDATE ON auldric_canonical_role_receipts
+    BEGIN
+      SELECT RAISE(ABORT, 'canonical role receipts are immutable');
+    END;
+
+    CREATE TRIGGER auldric_canonical_role_receipts_immutable_delete
+    BEFORE DELETE ON auldric_canonical_role_receipts
+    BEGIN
+      SELECT RAISE(ABORT, 'canonical role receipts are immutable');
+    END;
+  `);
+}
+
+function verifyOrganizationSchemaV3(database: NodeSqlite.DatabaseSync): void {
+  const actualTables = userTableNames(database);
+  const expectedTables = Object.keys(organizationSchemaV3Columns).sort();
+  if (
+    actualTables.length !== expectedTables.length ||
+    expectedTables.some((table, index) => actualTables[index] !== table)
+  ) {
+    throw new MarketingWorkspaceUnavailableError({
+      reason: "workspace_database_schema_stale",
+    });
+  }
+  for (const [table, columns] of Object.entries(organizationSchemaV3Columns)) {
+    if (!actualTables.includes(table) || !hasExactRequiredColumns(database, table, columns)) {
+      throw new MarketingWorkspaceUnavailableError({
+        reason: "workspace_database_schema_stale",
+      });
+    }
+  }
+  const actualTriggers = userTriggerNames(database);
+  if (organizationSchemaV3Triggers.some((trigger) => !actualTriggers.includes(trigger))) {
+    throw new MarketingWorkspaceUnavailableError({
+      reason: "workspace_database_schema_stale",
+    });
+  }
+  const actualDefinitions = canonicalSchemaDefinitions(database);
+  const expectedDefinitions = getExpectedCanonicalSchemaDefinitionsV3();
+  if (
+    actualDefinitions.length !== expectedDefinitions.length ||
+    actualDefinitions.some((definition, index) => {
+      const expected = expectedDefinitions[index];
+      return (
+        expected === undefined ||
+        definition.type !== expected.type ||
+        definition.name !== expected.name ||
+        definition.tableName !== expected.tableName ||
+        definition.sql !== expected.sql
+      );
+    })
+  ) {
+    throw new MarketingWorkspaceUnavailableError({
+      reason: "workspace_database_schema_stale",
+    });
+  }
+  const versions = database
+    .prepare("SELECT version FROM auldric_organization_schema_migrations ORDER BY version")
+    .all() as unknown as ReadonlyArray<SchemaVersionRow>;
+  if (
+    versions.length !== ORGANIZATION_SCHEMA_VERSION ||
+    versions.some((row, index) => row.version !== index + 1)
+  ) {
+    throw new MarketingWorkspaceUnavailableError({
+      reason: "workspace_database_schema_stale",
+    });
+  }
+}
+
 function migrateOrganizationSchemaV1ToV2(database: NodeSqlite.DatabaseSync): void {
   runTransaction(database, () => {
     verifyOrganizationSchemaV1(database);
@@ -1046,8 +1336,56 @@ function migrateOrganizationSchemaV1ToV2(database: NodeSqlite.DatabaseSync): voi
       .prepare(
         "INSERT INTO auldric_organization_schema_migrations(version, applied_at) VALUES (?, ?)",
       )
-      .run(ORGANIZATION_SCHEMA_VERSION, "schema-v2-canonical-content");
+      .run(2, "schema-v2-canonical-content");
     verifyOrganizationSchemaV2(database);
+  });
+}
+
+function migrateOrganizationSchemaV2ToV3(database: NodeSqlite.DatabaseSync): void {
+  runTransaction(database, () => {
+    verifyOrganizationSchemaV2(database);
+    createOrganizationSchemaV3Objects(database);
+    database.exec(`
+      INSERT INTO auldric_canonical_role_receipts(
+        revision_id, actor_id, actor_role, operation, created_at
+      )
+      SELECT r.revision_id, r.actor_id, 'legacy-unrecorded', i.operation, r.created_at
+      FROM auldric_canonical_revisions AS r
+      INNER JOIN auldric_canonical_idempotency AS i ON i.revision_id = r.revision_id;
+    `);
+    const migrationIntegrity = database
+      .prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM auldric_canonical_revisions) AS revisions,
+           (SELECT COUNT(*) FROM auldric_canonical_role_receipts) AS receipts,
+           (SELECT COUNT(*)
+            FROM auldric_canonical_role_receipts AS ar
+            INNER JOIN auldric_canonical_revisions AS r ON r.revision_id = ar.revision_id
+            INNER JOIN auldric_canonical_idempotency AS i ON i.revision_id = ar.revision_id
+            WHERE ar.actor_id <> r.actor_id
+               OR ar.created_at <> r.created_at
+               OR ar.operation <> i.operation
+               OR ar.actor_role <> 'legacy-unrecorded') AS invalid`,
+      )
+      .get() as unknown as {
+      readonly revisions: number;
+      readonly receipts: number;
+      readonly invalid: number;
+    };
+    if (
+      migrationIntegrity.revisions !== migrationIntegrity.receipts ||
+      migrationIntegrity.invalid !== 0
+    ) {
+      throw new MarketingWorkspaceUnavailableError({
+        reason: "workspace_database_schema_stale",
+      });
+    }
+    database
+      .prepare(
+        "INSERT INTO auldric_organization_schema_migrations(version, applied_at) VALUES (?, ?)",
+      )
+      .run(3, "schema-v3-role-at-action");
+    verifyOrganizationSchemaV3(database);
   });
 }
 
@@ -1063,8 +1401,18 @@ function migrateManagedOrganizationDatabase(
     .all() as unknown as ReadonlyArray<SchemaVersionRow>;
   if (versions.length === 1 && versions[0]?.version === 1) {
     migrateOrganizationSchemaV1ToV2(database);
+  }
+  const currentVersions = database
+    .prepare("SELECT version FROM auldric_organization_schema_migrations ORDER BY version")
+    .all() as unknown as ReadonlyArray<SchemaVersionRow>;
+  if (
+    currentVersions.length === 2 &&
+    currentVersions[0]?.version === 1 &&
+    currentVersions[1]?.version === 2
+  ) {
+    migrateOrganizationSchemaV2ToV3(database);
   } else {
-    verifyOrganizationSchemaV2(database);
+    verifyOrganizationSchemaV3(database);
   }
   verifyOrganizationDatabaseIdentity(database, input);
 }
@@ -1195,6 +1543,7 @@ interface WorkspaceLeaseEntry {
 interface StateRootCoordinator {
   readonly workspaceLeases: Map<string, WorkspaceLeaseEntry>;
   readonly deletionLocks: Map<string, Semaphore.Semaphore>;
+  readonly membershipLocks: Map<string, Semaphore.Semaphore>;
   readonly initializationLock: Semaphore.Semaphore;
 }
 
@@ -1214,6 +1563,7 @@ function stateRootCoordinator(stateRoot: string): StateRootCoordinator {
   const coordinator: StateRootCoordinator = {
     workspaceLeases: new Map(),
     deletionLocks: new Map(),
+    membershipLocks: new Map(),
     initializationLock: Semaphore.makeUnsafe(1),
   };
   stateRootCoordinators.set(stateRoot, coordinator);
@@ -1225,13 +1575,27 @@ export function makeOrganizationWorkspaceStore<RequestAuthority>(
 ): OrganizationWorkspaceStore<RequestAuthority> {
   const stateRoot = NodePath.resolve(config.stateRoot);
   const controlDatabasePath = NodePath.join(stateRoot, CONTROL_DATABASE_FILENAME);
-  const { workspaceLeases, deletionLocks, initializationLock } = stateRootCoordinator(stateRoot);
+  const { workspaceLeases, deletionLocks, membershipLocks, initializationLock } =
+    stateRootCoordinator(stateRoot);
 
   const authorize = (
     requestAuthority: RequestAuthority,
     requirement: MarketingWorkspaceAuthorizationRequirement,
   ) =>
     config.authorize(requestAuthority, requirement).pipe(
+      Effect.flatMap((actor) =>
+        Effect.try({
+          try: () => decodeAuthorizedActor(actor),
+          catch: () => new MarketingActorResolutionError({ reason: "request_authority_rejected" }),
+        }),
+      ),
+    );
+
+  const authorizeRoleAdministration = (
+    requestAuthority: RequestAuthority,
+    requirement: MarketingRoleAdministrationRequirement,
+  ) =>
+    config.authorizeRoleAdministration(requestAuthority, requirement).pipe(
       Effect.flatMap((actor) =>
         Effect.try({
           try: () => decodeAuthorizedActor(actor),
@@ -1307,6 +1671,16 @@ export function makeOrganizationWorkspaceStore<RequestAuthority>(
       deletionLocks.set(databaseKey, lock);
       return lock;
     });
+
+  const acquireMembershipLock = (organizationId: MarketingOrganizationId) =>
+    Effect.acquireRelease(
+      Effect.sync(() => {
+        const lock = membershipLocks.get(organizationId) ?? Semaphore.makeUnsafe(1);
+        membershipLocks.set(organizationId, lock);
+        return lock;
+      }).pipe(Effect.flatMap((lock) => lock.take(1).pipe(Effect.as(lock)))),
+      (lock) => lock.release(1).pipe(Effect.asVoid),
+    );
 
   const abortExclusiveDeletion = (databaseKey: string) =>
     Effect.sync(() => {
@@ -1401,14 +1775,11 @@ export function makeOrganizationWorkspaceStore<RequestAuthority>(
                 if (completedActor?.status !== "active") {
                   throw new MarketingActorResolutionError({ reason: "actor_binding_missing" });
                 }
-                const completedMembership = database
-                  .prepare(
-                    `SELECT status FROM marketing_organization_memberships
-                     WHERE organization_id = ? AND marketing_actor_id = ?`,
-                  )
-                  .get(input.selection.organizationId, completedActor.id) as unknown as
-                  | MembershipRow
-                  | undefined;
+                const completedMembership = readMembership(
+                  database,
+                  input.selection.organizationId,
+                  completedActor.id,
+                );
                 if (completedMembership === undefined) {
                   throw new MarketingActorResolutionError({ reason: "membership_missing" });
                 }
@@ -1418,6 +1789,7 @@ export function makeOrganizationWorkspaceStore<RequestAuthority>(
                 return {
                   databaseKey,
                   marketingActorId: completedActor.id as MarketingActorId,
+                  marketingRole: completedMembership.role,
                   alreadyCompleted: true,
                 };
               }
@@ -1486,22 +1858,19 @@ export function makeOrganizationWorkspaceStore<RequestAuthority>(
                 )
                 .run(input.selection.projectId, input.selection.organizationId, nowIso);
 
-              const membership = database
-                .prepare(
-                  `SELECT status FROM marketing_organization_memberships
-                   WHERE organization_id = ? AND marketing_actor_id = ?`,
-                )
-                .get(input.selection.organizationId, marketingActorId) as unknown as
-                | MembershipRow
-                | undefined;
+              const membership = readMembership(
+                database,
+                input.selection.organizationId,
+                marketingActorId,
+              );
               if (membership?.status === "revoked") {
                 throw new MarketingActorResolutionError({ reason: "membership_revoked" });
               }
               database
                 .prepare(
                   `INSERT OR IGNORE INTO marketing_organization_memberships(
-                     organization_id, marketing_actor_id, status, bound_at
-                   ) VALUES (?, ?, 'active', ?)`,
+                     organization_id, marketing_actor_id, status, bound_at, role
+                   ) VALUES (?, ?, 'active', ?, 'approver')`,
                 )
                 .run(input.selection.organizationId, marketingActorId, nowIso);
 
@@ -1569,7 +1938,12 @@ export function makeOrganizationWorkspaceStore<RequestAuthority>(
                   nowIso,
                 );
 
-              return { databaseKey, marketingActorId, alreadyCompleted: false };
+              return {
+                databaseKey,
+                marketingActorId,
+                marketingRole: membership?.role ?? "approver",
+                alreadyCompleted: false,
+              };
             }),
           catch: (cause) => mapStoreCause("prepare_provision", cause),
         }),
@@ -1640,22 +2014,22 @@ export function makeOrganizationWorkspaceStore<RequestAuthority>(
       origin: WorkspaceRow["origin"],
       permission: "bootstrap-new-organization" | "backfill-workspace",
     ): Effect.fn.Return<OrganizationWorkspaceBinding, OrganizationWorkspaceStoreError> {
-      const actor = yield* authorize(input.requestAuthority, {
-        permission,
-        selection: input.selection,
-      });
-      yield* initialize();
-      const now = yield* DateTime.now;
-      const nowIso = DateTime.formatIso(now);
-      const authorizedInput: AuthorizedProvisionOrganizationWorkspaceInput = {
-        actor,
-        selection: input.selection,
-        idempotencyKey: input.idempotencyKey,
-      };
       const databaseKey = organizationDatabaseKey(input.selection.organizationId);
       return yield* Effect.scoped(
         Effect.gen(function* () {
           yield* acquireWorkspaceLease(databaseKey);
+          yield* acquireMembershipLock(input.selection.organizationId);
+          const actor = yield* authorize(input.requestAuthority, {
+            permission,
+            selection: input.selection,
+          });
+          yield* initialize();
+          const nowIso = DateTime.formatIso(yield* DateTime.now);
+          const authorizedInput: AuthorizedProvisionOrganizationWorkspaceInput = {
+            actor,
+            selection: input.selection,
+            idempotencyKey: input.idempotencyKey,
+          };
           const prepared = yield* prepareControlProvision(authorizedInput, origin, nowIso);
           const databasePath = organizationWorkspaceDatabasePath(
             stateRoot,
@@ -1681,6 +2055,7 @@ export function makeOrganizationWorkspaceStore<RequestAuthority>(
             );
             return {
               marketingActorId: prepared.marketingActorId,
+              marketingRole: prepared.marketingRole,
               selection: input.selection,
               databaseKey: prepared.databaseKey,
               state: "active" as const,
@@ -1748,6 +2123,7 @@ export function makeOrganizationWorkspaceStore<RequestAuthority>(
           yield* finishControlProvision(authorizedInput, nowIso);
           return {
             marketingActorId: prepared.marketingActorId,
+            marketingRole: prepared.marketingRole,
             selection: input.selection,
             databaseKey: prepared.databaseKey,
             state: "active" as const,
@@ -1767,13 +2143,16 @@ export function makeOrganizationWorkspaceStore<RequestAuthority>(
   const join: OrganizationWorkspaceStore<RequestAuthority>["join"] = (input) =>
     Effect.scoped(
       Effect.gen(function* () {
+        const requestedRole = input.role ?? "viewer";
+        const databaseKey = organizationDatabaseKey(input.selection.organizationId);
+        yield* acquireWorkspaceLease(databaseKey);
+        yield* acquireMembershipLock(input.selection.organizationId);
         const actor = yield* authorize(input.requestAuthority, {
           permission: "join-existing-organization",
           selection: input.selection,
+          requestedRole,
         });
         yield* initialize();
-        const databaseKey = organizationDatabaseKey(input.selection.organizationId);
-        yield* acquireWorkspaceLease(databaseKey);
 
         const assertActiveBinding = (database: NodeSqlite.DatabaseSync): WorkspaceRow => {
           const organization = database
@@ -1876,31 +2255,34 @@ export function makeOrganizationWorkspaceStore<RequestAuthority>(
                        ) VALUES (?, ?, ?, 'active', ?)`,
                     )
                     .run(actorId, actor.issuer, actor.subject, nowIso);
-                  const membership = database
-                    .prepare(
-                      `SELECT status FROM marketing_organization_memberships
-                       WHERE organization_id = ? AND marketing_actor_id = ?`,
-                    )
-                    .get(input.selection.organizationId, actorId) as unknown as
-                    | MembershipRow
-                    | undefined;
+                  const membership = readMembership(
+                    database,
+                    input.selection.organizationId,
+                    actorId,
+                  );
                   if (membership?.status === "revoked") {
                     throw new MarketingActorResolutionError({ reason: "membership_revoked" });
+                  }
+                  if (membership !== undefined && membership.role !== requestedRole) {
+                    throw new MarketingWorkspaceConflictError({
+                      reason: "membership_role_conflict",
+                    });
                   }
                   database
                     .prepare(
                       `INSERT OR IGNORE INTO marketing_organization_memberships(
-                         organization_id, marketing_actor_id, status, bound_at
-                       ) VALUES (?, ?, 'active', ?)`,
+                         organization_id, marketing_actor_id, status, bound_at, role
+                       ) VALUES (?, ?, 'active', ?, ?)`,
                     )
-                    .run(input.selection.organizationId, actorId, nowIso);
-                  return { actorId, workspace };
+                    .run(input.selection.organizationId, actorId, nowIso, requestedRole);
+                  return { actorId, role: membership?.role ?? requestedRole, workspace };
                 }),
               catch: (cause) => mapStoreCause("join_organization", cause),
             }),
         );
         return {
           marketingActorId: marketingActorId.actorId,
+          marketingRole: marketingActorId.role,
           selection: input.selection,
           databaseKey: marketingActorId.workspace.databaseKey,
           state: "active",
@@ -1916,6 +2298,9 @@ export function makeOrganizationWorkspaceStore<RequestAuthority>(
   ): Effect.Effect<A, E | OrganizationWorkspaceStoreError, R> =>
     Effect.scoped(
       Effect.gen(function* () {
+        const databaseKey = organizationDatabaseKey(input.selection.organizationId);
+        yield* acquireWorkspaceLease(databaseKey);
+        yield* acquireMembershipLock(input.selection.organizationId);
         const actor = yield* authorize(input.requestAuthority, requirement);
         yield* initialize();
         const resolved = yield* withDatabase(controlDatabasePath, "resolve_workspace", (database) =>
@@ -1934,14 +2319,11 @@ export function makeOrganizationWorkspaceStore<RequestAuthority>(
                 throw new MarketingActorResolutionError({ reason: "actor_binding_revoked" });
               }
 
-              const membership = database
-                .prepare(
-                  `SELECT status FROM marketing_organization_memberships
-                 WHERE organization_id = ? AND marketing_actor_id = ?`,
-                )
-                .get(input.selection.organizationId, actorRow.id) as unknown as
-                | MembershipRow
-                | undefined;
+              const membership = readMembership(
+                database,
+                input.selection.organizationId,
+                actorRow.id,
+              );
               if (membership === undefined) {
                 throw new MarketingActorResolutionError({ reason: "membership_missing" });
               }
@@ -1998,14 +2380,13 @@ export function makeOrganizationWorkspaceStore<RequestAuthority>(
               }
               return {
                 marketingActorId: actorRow.id as MarketingActorId,
+                marketingRole: membership.role,
                 databaseKey: workspace.databaseKey,
               };
             },
             catch: (cause) => mapStoreCause("resolve_workspace", cause),
           }),
         );
-
-        yield* acquireWorkspaceLease(resolved.databaseKey);
 
         const databasePath = organizationWorkspaceDatabasePath(
           stateRoot,
@@ -2030,6 +2411,7 @@ export function makeOrganizationWorkspaceStore<RequestAuthority>(
             Effect.andThen(
               use({
                 marketingActorId: resolved.marketingActorId,
+                marketingRole: resolved.marketingRole,
                 selection: input.selection,
                 databaseKey: resolved.databaseKey,
                 databasePath,
@@ -2048,68 +2430,308 @@ export function makeOrganizationWorkspaceStore<RequestAuthority>(
       use,
     );
 
-  const revokeMembership: OrganizationWorkspaceStore<RequestAuthority>["revokeMembership"] = (
-    input,
-  ) =>
-    Effect.gen(function* () {
-      yield* authorize(input.requestAuthority, {
-        permission: "revoke-membership",
+  const assignMembershipRole: OrganizationWorkspaceStore<RequestAuthority>["assignMembershipRole"] =
+    Effect.fn("OrganizationWorkspaceStore.assignMembershipRole")(function* (input) {
+      const role = yield* decodeMarketingWorkspaceRole(input.role).pipe(
+        Effect.mapError(
+          () => new MarketingActorResolutionError({ reason: "request_authority_rejected" }),
+        ),
+      );
+      const administrationActor = yield* authorizeRoleAdministration(input.requestAuthority, {
+        operation: "assign-membership-role",
         selection: input.selection,
         targetMarketingActorId: input.targetMarketingActorId,
+        role,
       });
-      yield* initialize();
-      const nowIso = DateTime.formatIso(yield* DateTime.now);
-      return yield* withDatabase(controlDatabasePath, "revoke_membership", (database) =>
-        Effect.try({
-          try: () =>
-            runTransaction(database, () => {
-              const workspace = database
-                .prepare(
-                  `SELECT organization_id AS organizationId, project_id AS projectId,
-                          id AS workspaceId, database_key AS databaseKey, state, origin
-                   FROM marketing_workspaces WHERE id = ?`,
-                )
-                .get(input.selection.workspaceId) as unknown as WorkspaceRow | undefined;
-              if (workspace?.state !== "active") {
-                throw new MarketingWorkspaceUnavailableError({ reason: "workspace_unavailable" });
-              }
-              if (
-                workspace.organizationId !== input.selection.organizationId ||
-                workspace.projectId !== input.selection.projectId
-              ) {
-                throw new MarketingWorkspaceCrossOrganizationError({});
-              }
-              const result = database
-                .prepare(
-                  `UPDATE marketing_organization_memberships
-                   SET status = 'revoked', revoked_at = ?
-                   WHERE organization_id = ? AND marketing_actor_id = ? AND status = 'active'`,
-                )
-                .run(nowIso, input.selection.organizationId, input.targetMarketingActorId);
-              return result.changes > 0;
+      return yield* resolve(
+        { requestAuthority: input.requestAuthority, selection: input.selection },
+        ({ marketingActorId, marketingRole }) => {
+          if (marketingRole !== "approver") {
+            return Effect.fail(
+              new MarketingActorResolutionError({ reason: "request_authority_rejected" }),
+            );
+          }
+          return withDatabase(controlDatabasePath, "assign_membership_role", (database) =>
+            Effect.try({
+              try: () =>
+                runTransaction(database, () => {
+                  const actingActor = database
+                    .prepare(
+                      `SELECT id, status FROM marketing_actors
+                       WHERE t3_actor_issuer = ? AND t3_actor_subject = ?`,
+                    )
+                    .get(administrationActor.issuer, administrationActor.subject) as unknown as
+                    | ActorRow
+                    | undefined;
+                  if (actingActor?.status !== "active" || actingActor.id !== marketingActorId) {
+                    throw new MarketingActorResolutionError({
+                      reason: "request_authority_rejected",
+                    });
+                  }
+                  const targetMembership = readMembership(
+                    database,
+                    input.selection.organizationId,
+                    input.targetMarketingActorId,
+                  );
+                  if (targetMembership === undefined) {
+                    throw new MarketingActorResolutionError({ reason: "membership_missing" });
+                  }
+                  if (targetMembership.status !== "active") {
+                    throw new MarketingActorResolutionError({ reason: "membership_revoked" });
+                  }
+                  if (targetMembership.role === "approver" && role !== "approver") {
+                    const activeApprovers = database
+                      .prepare(
+                        `SELECT COUNT(*) AS count FROM marketing_organization_memberships
+                         WHERE organization_id = ? AND status = 'active' AND role = 'approver'`,
+                      )
+                      .get(input.selection.organizationId) as unknown as {
+                      readonly count: number;
+                    };
+                    if (activeApprovers.count <= 1) {
+                      throw new MarketingWorkspaceConflictError({
+                        reason: "last_active_approver_required",
+                      });
+                    }
+                  }
+                  database
+                    .prepare(
+                      `UPDATE marketing_organization_memberships SET role = ?
+                       WHERE organization_id = ? AND marketing_actor_id = ? AND status = 'active'`,
+                    )
+                    .run(role, input.selection.organizationId, input.targetMarketingActorId);
+                  const updated = readMembership(
+                    database,
+                    input.selection.organizationId,
+                    input.targetMarketingActorId,
+                  );
+                  if (updated?.status !== "active" || updated.role !== role) {
+                    throw new MarketingWorkspaceConflictError({
+                      reason: "membership_role_write_not_visible",
+                    });
+                  }
+                  return {
+                    marketingActorId: input.targetMarketingActorId,
+                    marketingRole: updated.role,
+                    selection: input.selection,
+                  };
+                }),
+              catch: (cause) => mapStoreCause("assign_membership_role", cause),
             }),
-          catch: (cause) => mapStoreCause("revoke_membership", cause),
+          );
+        },
+      );
+    });
+
+  const recoverLegacyApprover: OrganizationWorkspaceStore<RequestAuthority>["recoverLegacyApprover"] =
+    Effect.fn("OrganizationWorkspaceStore.recoverLegacyApprover")(function* (input) {
+      return yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* acquireMembershipLock(input.selection.organizationId);
+          const recoveryActor = yield* authorizeRoleAdministration(input.requestAuthority, {
+            operation: "recover-legacy-approver",
+            selection: input.selection,
+            targetMarketingActorId: input.targetMarketingActorId,
+            role: "approver",
+          });
+          yield* initialize();
+          return yield* withDatabase(controlDatabasePath, "recover_legacy_approver", (database) =>
+            Effect.try({
+              try: () =>
+                runTransaction(database, () => {
+                  const workspace = database
+                    .prepare(
+                      `SELECT organization_id AS organizationId, project_id AS projectId,
+                              id AS workspaceId, database_key AS databaseKey, state, origin
+                       FROM marketing_workspaces WHERE id = ?`,
+                    )
+                    .get(input.selection.workspaceId) as unknown as WorkspaceRow | undefined;
+                  if (workspace?.state !== "active") {
+                    throw new MarketingWorkspaceUnavailableError({
+                      reason: "workspace_unavailable",
+                    });
+                  }
+                  if (
+                    workspace.organizationId !== input.selection.organizationId ||
+                    workspace.projectId !== input.selection.projectId
+                  ) {
+                    throw new MarketingWorkspaceCrossOrganizationError({});
+                  }
+                  const actingActor = database
+                    .prepare(
+                      `SELECT id, status FROM marketing_actors
+                       WHERE t3_actor_issuer = ? AND t3_actor_subject = ?`,
+                    )
+                    .get(recoveryActor.issuer, recoveryActor.subject) as unknown as
+                    | ActorRow
+                    | undefined;
+                  if (
+                    actingActor?.status !== "active" ||
+                    actingActor.id !== input.targetMarketingActorId
+                  ) {
+                    throw new MarketingActorResolutionError({
+                      reason: "request_authority_rejected",
+                    });
+                  }
+                  const targetMembership = readMembership(
+                    database,
+                    input.selection.organizationId,
+                    input.targetMarketingActorId,
+                  );
+                  if (targetMembership?.status !== "active") {
+                    throw new MarketingActorResolutionError({
+                      reason:
+                        targetMembership === undefined
+                          ? "membership_missing"
+                          : "membership_revoked",
+                    });
+                  }
+                  const activeApprovers = database
+                    .prepare(
+                      `SELECT COUNT(*) AS count FROM marketing_organization_memberships
+                       WHERE organization_id = ? AND status = 'active' AND role = 'approver'`,
+                    )
+                    .get(input.selection.organizationId) as unknown as { readonly count: number };
+                  if (activeApprovers.count !== 0) {
+                    throw new MarketingWorkspaceConflictError({
+                      reason: "legacy_approver_recovery_not_required",
+                    });
+                  }
+                  database
+                    .prepare(
+                      `UPDATE marketing_organization_memberships SET role = 'approver'
+                       WHERE organization_id = ? AND marketing_actor_id = ? AND status = 'active'`,
+                    )
+                    .run(input.selection.organizationId, input.targetMarketingActorId);
+                  const updated = readMembership(
+                    database,
+                    input.selection.organizationId,
+                    input.targetMarketingActorId,
+                  );
+                  if (updated?.status !== "active" || updated.role !== "approver") {
+                    throw new MarketingWorkspaceConflictError({
+                      reason: "membership_role_write_not_visible",
+                    });
+                  }
+                  return {
+                    marketingActorId: input.targetMarketingActorId,
+                    marketingRole: updated.role,
+                    selection: input.selection,
+                  };
+                }),
+              catch: (cause) => mapStoreCause("recover_legacy_approver", cause),
+            }),
+          );
         }),
       );
     });
 
+  const revokeMembership: OrganizationWorkspaceStore<RequestAuthority>["revokeMembership"] = (
+    input,
+  ) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* acquireMembershipLock(input.selection.organizationId);
+        const revokingActor = yield* authorize(input.requestAuthority, {
+          permission: "revoke-membership",
+          selection: input.selection,
+          targetMarketingActorId: input.targetMarketingActorId,
+        });
+        yield* initialize();
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        return yield* withDatabase(controlDatabasePath, "revoke_membership", (database) =>
+          Effect.try({
+            try: () =>
+              runTransaction(database, () => {
+                const actingActor = database
+                  .prepare(
+                    `SELECT id, status FROM marketing_actors
+                     WHERE t3_actor_issuer = ? AND t3_actor_subject = ?`,
+                  )
+                  .get(revokingActor.issuer, revokingActor.subject) as unknown as
+                  | ActorRow
+                  | undefined;
+                if (actingActor?.status !== "active") {
+                  throw new MarketingActorResolutionError({
+                    reason: "request_authority_rejected",
+                  });
+                }
+                const actingMembership = readMembership(
+                  database,
+                  input.selection.organizationId,
+                  actingActor.id,
+                );
+                if (actingMembership?.status !== "active" || actingMembership.role !== "approver") {
+                  throw new MarketingActorResolutionError({
+                    reason: "request_authority_rejected",
+                  });
+                }
+                const workspace = database
+                  .prepare(
+                    `SELECT organization_id AS organizationId, project_id AS projectId,
+                          id AS workspaceId, database_key AS databaseKey, state, origin
+                   FROM marketing_workspaces WHERE id = ?`,
+                  )
+                  .get(input.selection.workspaceId) as unknown as WorkspaceRow | undefined;
+                if (workspace?.state !== "active") {
+                  throw new MarketingWorkspaceUnavailableError({ reason: "workspace_unavailable" });
+                }
+                if (
+                  workspace.organizationId !== input.selection.organizationId ||
+                  workspace.projectId !== input.selection.projectId
+                ) {
+                  throw new MarketingWorkspaceCrossOrganizationError({});
+                }
+                const targetMembership = readMembership(
+                  database,
+                  input.selection.organizationId,
+                  input.targetMarketingActorId,
+                );
+                if (targetMembership?.status === "active" && targetMembership.role === "approver") {
+                  const activeApprovers = database
+                    .prepare(
+                      `SELECT COUNT(*) AS count FROM marketing_organization_memberships
+                     WHERE organization_id = ? AND status = 'active' AND role = 'approver'`,
+                    )
+                    .get(input.selection.organizationId) as unknown as { readonly count: number };
+                  if (activeApprovers.count <= 1) {
+                    throw new MarketingWorkspaceConflictError({
+                      reason: "last_active_approver_required",
+                    });
+                  }
+                }
+                const result = database
+                  .prepare(
+                    `UPDATE marketing_organization_memberships
+                   SET status = 'revoked', revoked_at = ?
+                   WHERE organization_id = ? AND marketing_actor_id = ? AND status = 'active'`,
+                  )
+                  .run(nowIso, input.selection.organizationId, input.targetMarketingActorId);
+                return result.changes > 0;
+              }),
+            catch: (cause) => mapStoreCause("revoke_membership", cause),
+          }),
+        );
+      }),
+    );
+
   const rollbackProvisioning: OrganizationWorkspaceStore<RequestAuthority>["rollbackProvisioning"] =
     (input) =>
       Effect.gen(function* () {
-        yield* authorize(input.requestAuthority, {
-          permission: "rollback-provisioning",
-          selection: input.selection,
-        });
-        yield* initialize();
         const databaseKey = organizationDatabaseKey(input.selection.organizationId);
         const databasePath = organizationWorkspaceDatabasePath(
           stateRoot,
           input.selection.organizationId,
         );
-        const nowIso = DateTime.formatIso(yield* DateTime.now);
         const deletionLock = yield* getDeletionLock(databaseKey);
         return yield* deletionLock.withPermits(1)(
           Effect.gen(function* () {
+            yield* authorize(input.requestAuthority, {
+              permission: "rollback-provisioning",
+              selection: input.selection,
+            });
+            yield* initialize();
+            const nowIso = DateTime.formatIso(yield* DateTime.now);
             let controlMarked = false;
             const attempt = Effect.uninterruptibleMask((restore) =>
               Effect.gen(function* () {
@@ -2298,12 +2920,6 @@ export function makeOrganizationWorkspaceStore<RequestAuthority>(
   const deleteOrganizationWorkspace: OrganizationWorkspaceStore<RequestAuthority>["deleteOrganizationWorkspace"] =
     (input) =>
       Effect.gen(function* () {
-        yield* authorize(input.requestAuthority, {
-          permission: "delete-workspace",
-          selection: input.selection,
-        });
-        yield* initialize();
-        const nowIso = DateTime.formatIso(yield* DateTime.now);
         const databaseKey = organizationDatabaseKey(input.selection.organizationId);
         const databasePath = organizationWorkspaceDatabasePath(
           stateRoot,
@@ -2312,6 +2928,12 @@ export function makeOrganizationWorkspaceStore<RequestAuthority>(
         const deletionLock = yield* getDeletionLock(databaseKey);
         return yield* deletionLock.withPermits(1)(
           Effect.gen(function* () {
+            yield* authorize(input.requestAuthority, {
+              permission: "delete-workspace",
+              selection: input.selection,
+            });
+            yield* initialize();
+            const nowIso = DateTime.formatIso(yield* DateTime.now);
             let controlMarked = false;
             const attempt = Effect.gen(function* () {
               const gate = yield* beginExclusiveDeletion(databaseKey);
@@ -2650,6 +3272,8 @@ export function makeOrganizationWorkspaceStore<RequestAuthority>(
     join,
     resolve,
     revokeMembership,
+    assignMembershipRole,
+    recoverLegacyApprover,
     rollbackProvisioning,
     deleteOrganizationWorkspace,
     linkT3Reference,

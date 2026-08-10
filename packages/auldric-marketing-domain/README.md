@@ -1,8 +1,8 @@
 # Auldric Marketing organization storage boundary
 
-This package owns the issue #5 identity-routing and physical organization-database foundation and
-the issue #8 canonical Marketing content store. It does not authenticate a request and cannot
-decode or mint a T3 actor.
+This package owns the issue #5 identity-routing and physical organization-database foundation, the
+issue #6 role policy, and the issue #8 canonical Marketing content store. It does not authenticate
+a request and cannot decode or mint a T3 actor.
 
 The server composition root must instantiate `makeOrganizationWorkspaceStore` with an
 `authorize(requestAuthority, requirement)` adapter. `requestAuthority` is generic so the adapter
@@ -27,17 +27,22 @@ The store asks for one explicit permission per lifecycle operation:
 
 Those lifecycle permissions remain unchanged by issue #8. `makeMarketingCanonicalStore` composes
 over an already constructed organization store and asks a separate injected authorizer for an exact
-content operation. The requirement carries the resolved Marketing actor, organization selection,
-typed object identity, and canonical claim where relevant. The server's issue #6 role adapter owns
-that decision; wire credentials and caller-created actor IDs are never accepted by this package.
+content operation. The requirement carries the resolved Marketing actor and role, organization
+selection, typed object identity, and canonical claim where relevant. The issue #6 role adapter
+maps every exact canonical operation to list, read, fact-search, export, create, edit, save, review,
+or approve. The canonical snapshot export is a real data-producing operation: it revalidates the
+actor and role, reads all current heads, and returns exporter actor/role attribution while the same
+membership lock remains held. Wire credentials and caller-created actor IDs are never accepted by
+this package.
 
 The canonical content store persists source, workflow-instance, plan, artifact, saved-output,
 review, decision, and next-action heads in the resolved physical organization database. Every write
 requires an expected version and idempotency key, creates an immutable revision, records the acting
-Marketing actor and typed schema/definition references, normalizes source/review/decision revision
-edges, and returns a database read-back. Registered outputs use their own identity and a registry-
-accepted renderer reference; they cannot target or overwrite an artifact head. The schema and
-renderer registry is injected so issue #8 does not invent issue #19's definition catalog.
+Marketing actor and role-at-action plus typed schema/definition references, normalizes
+source/review/decision revision edges, and returns a database read-back. Registered outputs use
+their own identity and a registry-accepted renderer reference; they cannot target or overwrite an
+artifact head. The schema and renderer registry is injected so issue #8 does not invent issue
+#19's definition catalog.
 
 The injected registry also derives a narrow set of typed projection facts from each validated
 payload. Those facts are stored with, and made immutable by, the exact revision that produced them.
@@ -48,13 +53,23 @@ facts to mutate canonical heads. Issue #19 owns the concrete fact keys and rollu
 Bootstrap is public only for a genuinely new organization. It generates or resolves the Marketing
 actor ID inside the transaction and atomically rejects an existing organization before inserting
 an actor or membership. Joining an existing organization is a separate operation and requires the
-server to authorize an invitation or equivalent role capability.
+server to authorize an invitation or equivalent role capability. A new owner is an approver;
+ordinary joins default to viewer. Exact invitation-bound roles, separate role administration,
+last-approver protection, and per-operation membership locking prevent self-promotion and stale
+role use. Approvers may revoke another membership, but non-members and insufficient roles receive
+the same closed denial before workspace existence or organization binding is inspected. An exact,
+server-held legacy-recovery grant may promote only its bound active actor when an upgraded
+organization has zero approvers; ordinary request authority cannot invoke that recovery.
 
 Each organization database has a hashed physical path and self-identifying schema. Migration is
-strict: an empty database is v0, v0 advances through v1 to v2, exact v1 upgrades transactionally,
-exact v2 is repeatable, and forward, partial, or unidentified schemas fail closed. Resolution holds
-a scoped lease around the open
-SQLite handle. All store factories for the same resolved state root share one process-local
+strict: an empty database is v0, v0 advances through v1, v2, and v3, exact older versions upgrade
+transactionally, exact v3 is repeatable, and forward, partial, or unidentified schemas fail closed.
+The control database similarly upgrades exact v1 memberships to v2 with a non-privileged viewer
+default and exact role-table validation. Pre-v3 canonical revisions receive the explicit
+`legacy-unrecorded` role-at-action sentinel during migration, never a fabricated viewer or
+privileged role; new writes accept only a current decoded workspace role. Resolution holds a
+scoped lease around the open SQLite handle. All store factories for the same resolved state root
+share one process-local
 coordinator, so initialization, leases, and deletion locks cannot diverge when the composition root
 creates multiple adapters. Deletion first records `deleting`, blocks new leases, drains existing
 leases without polling, erases the database/WAL/SHM files, revokes memberships, and nulls every
@@ -73,8 +88,9 @@ processes at the same Auldric state root. Coordinators remain registered for the
 that set is bounded by the server's configured Auldric state roots. They are not evicted because a
 factory has no scoped shutdown signal that could prove every older adapter and lease is gone.
 
-Issue #6 still owns the production request-authority and role adapter. Issue #11 owns the full
-consequential audit model, and issue #19 owns exact workflow/artifact families, payload schemas,
-renderers, and rollup semantics. This package supplies their fail-closed persistence seam without
-claiming those layers are implemented. Content never falls back to T3 `state.sqlite`, browser state,
-another organization, or documentation.
+The server owns the production request-authority adapter and must revalidate its native session and
+verified actor for every call. Issue #11 owns the full consequential audit model, and issue #19
+owns exact workflow/artifact families, payload schemas, renderers, and rollup semantics. This
+package supplies their fail-closed persistence seam without claiming those consumers are
+implemented. Content never falls back to T3 `state.sqlite`, browser state, another organization, or
+documentation.

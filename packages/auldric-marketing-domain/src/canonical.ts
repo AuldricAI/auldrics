@@ -150,6 +150,7 @@ export const MarketingCanonicalContentOperation = Schema.Literals([
   "list-canonical-inventory",
   "list-canonical-revisions",
   "query-canonical-facts",
+  "export-canonical-snapshot",
   "read-canonical-object",
   "create-source",
   "edit-source",
@@ -193,6 +194,7 @@ export interface MarketingCanonicalInventoryItem {
   readonly definition?: MarketingCanonicalDefinitionReference;
   readonly scope: MarketingCanonicalScope;
   readonly actorId: import("./identity.ts").MarketingActorId;
+  readonly actorRole: import("./identity.ts").MarketingRoleAtAction;
   readonly createdAt: import("effect/DateTime").Utc;
   readonly updatedAt: import("effect/DateTime").Utc;
 }
@@ -204,6 +206,15 @@ export interface MarketingCanonicalRecord extends MarketingCanonicalInventoryIte
   readonly reviewReferences: ReadonlyArray<MarketingReviewRevisionReference>;
   readonly decisionReferences: ReadonlyArray<MarketingDecisionRevisionReference>;
   readonly projection?: MarketingCanonicalProjectionReference;
+}
+
+/** One tenant-scoped, lock-consistent export of the current canonical heads. */
+export interface MarketingCanonicalExportSnapshot {
+  readonly format: "auldric-marketing-canonical-v1";
+  readonly selection: import("./identity.ts").MarketingWorkspaceSelection;
+  readonly exportedByActorId: import("./identity.ts").MarketingActorId;
+  readonly exportedByRole: import("./identity.ts").MarketingWorkspaceRole;
+  readonly records: ReadonlyArray<MarketingCanonicalRecord>;
 }
 
 export interface MarketingCanonicalFactRecord {

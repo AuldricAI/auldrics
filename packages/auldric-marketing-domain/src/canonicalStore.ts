@@ -13,6 +13,7 @@ import {
   type MarketingCanonicalFactKey,
   MarketingCanonicalFactKey as MarketingCanonicalFactKeySchema,
   type MarketingCanonicalFactRecord,
+  type MarketingCanonicalExportSnapshot,
   type MarketingCanonicalInventoryItem,
   type MarketingCanonicalJson,
   type MarketingCanonicalKey,
@@ -58,9 +59,11 @@ import {
   MarketingCanonicalRevisionId,
   MarketingIdempotencyKey,
   MarketingActorId,
+  MarketingRoleAtAction,
   type MarketingCanonicalRevisionId as MarketingCanonicalRevisionIdType,
   type MarketingIdempotencyKey as MarketingIdempotencyKeyType,
   type MarketingWorkspaceSelection,
+  type MarketingWorkspaceRole as MarketingWorkspaceRoleType,
 } from "./identity.ts";
 import {
   type OrganizationWorkspaceStore,
@@ -71,6 +74,7 @@ export interface MarketingCanonicalAuthorizationRequirement {
   readonly operation: MarketingCanonicalContentOperation;
   readonly selection: MarketingWorkspaceSelection;
   readonly resolvedMarketingActorId: MarketingActorId;
+  readonly resolvedMarketingRole: MarketingWorkspaceRoleType;
   readonly object?: MarketingCanonicalObjectIdentity;
   readonly canonicalKey?: MarketingCanonicalKey;
   readonly factKey?: MarketingCanonicalFactKey;
@@ -194,6 +198,10 @@ export interface MarketingCanonicalStore<RequestAuthority> {
     ReadonlyArray<MarketingCanonicalFactRecord>,
     MarketingCanonicalStoreErrorType
   >;
+  readonly exportSnapshot: (input: {
+    readonly requestAuthority: RequestAuthority;
+    readonly selection: MarketingWorkspaceSelection;
+  }) => Effect.Effect<MarketingCanonicalExportSnapshot, MarketingCanonicalStoreErrorType>;
   readonly write: (
     input: WriteMarketingCanonicalObjectInput<RequestAuthority>,
   ) => Effect.Effect<MarketingCanonicalRecord, MarketingCanonicalStoreErrorType>;
@@ -238,6 +246,8 @@ interface CanonicalRevisionRow extends CanonicalHeadRow {
   readonly payloadJson: string;
   readonly payloadSha256: string;
   readonly actorId: string;
+  readonly receiptActorId: string | null;
+  readonly actorRole: string | null;
   readonly revisionCreatedAt: string;
 }
 
@@ -261,6 +271,9 @@ interface CanonicalFactQueryRow extends CanonicalFactRow {
   readonly objectKind: MarketingCanonicalObjectIdentity["kind"];
   readonly revisionId: string;
   readonly revisionVersion: number;
+  readonly actorId: string;
+  readonly receiptActorId: string | null;
+  readonly actorRole: string | null;
 }
 
 interface CanonicalIdempotencyRow {
@@ -311,6 +324,7 @@ const decodeJson = Schema.decodeUnknownSync(Schema.Json);
 const decodeIdempotencyKey = Schema.decodeUnknownSync(MarketingIdempotencyKey);
 const decodeRevisionId = Schema.decodeUnknownSync(MarketingCanonicalRevisionId);
 const decodeActorId = Schema.decodeUnknownSync(MarketingActorId);
+const decodeActorRole = Schema.decodeUnknownSync(MarketingRoleAtAction);
 
 function sha256(value: string): string {
   return NodeCrypto.createHash("sha256").update(value).digest("hex");
@@ -454,9 +468,12 @@ function revisionSelect(where: string): string {
     r.payload_json AS payloadJson,
     r.payload_sha256 AS payloadSha256,
     r.actor_id AS actorId,
+    ar.actor_id AS receiptActorId,
+    ar.actor_role AS actorRole,
     r.created_at AS revisionCreatedAt
   FROM auldric_canonical_objects o
   JOIN auldric_canonical_revisions r ON r.object_id = o.object_id
+  LEFT JOIN auldric_canonical_role_receipts ar ON ar.revision_id = r.revision_id
   ${where}`;
 }
 
@@ -631,6 +648,12 @@ function inventoryFromRow(
   ) {
     throw validationFailure("invalid_stored_payload", row.revisionId);
   }
+  const actorRole = roleAtActionFromStored(
+    row.actorId,
+    row.receiptActorId,
+    row.actorRole,
+    row.revisionId,
+  );
   const object = decodeCanonicalObjectIdentity({ kind: row.objectKind, id: row.objectId });
   const definition =
     row.definitionKey === null || row.definitionVersion === null
@@ -648,9 +671,26 @@ function inventoryFromRow(
     ...(definition === undefined ? {} : { definition }),
     scope: scopeFromRow(row),
     actorId: decodeActorId(row.actorId),
+    actorRole,
     createdAt: DateTime.makeUnsafe(row.objectCreatedAt),
     updatedAt: DateTime.makeUnsafe(row.revisionCreatedAt),
   };
+}
+
+function roleAtActionFromStored(
+  actorId: string,
+  receiptActorId: string | null,
+  actorRole: string | null,
+  revisionId: string,
+) {
+  if (receiptActorId === null || actorRole === null || receiptActorId !== actorId) {
+    throw validationFailure("invalid_stored_payload", revisionId);
+  }
+  try {
+    return decodeActorRole(actorRole);
+  } catch {
+    throw validationFailure("invalid_stored_payload", revisionId);
+  }
 }
 
 function recordFromRow(
@@ -795,15 +835,29 @@ function assertRevisionTarget(
   }
   const revision = database
     .prepare(
-      `SELECT 1 AS found FROM auldric_canonical_revisions
-       WHERE object_id = ? AND revision_id = ? AND version = ?`,
+      `SELECT r.actor_id AS actorId,
+              ar.actor_id AS receiptActorId,
+              ar.actor_role AS actorRole
+       FROM auldric_canonical_revisions AS r
+       LEFT JOIN auldric_canonical_role_receipts AS ar ON ar.revision_id = r.revision_id
+       WHERE r.object_id = ? AND r.revision_id = ? AND r.version = ?`,
     )
     .get(target.id, target.revision.revisionId, target.revision.version) as unknown as
-    | { readonly found: 1 }
+    | {
+        readonly actorId: string;
+        readonly receiptActorId: string | null;
+        readonly actorRole: string | null;
+      }
     | undefined;
   if (revision === undefined) {
     throw new MarketingCanonicalConflictError({ reason: "referenced_revision_missing" });
   }
+  roleAtActionFromStored(
+    revision.actorId,
+    revision.receiptActorId,
+    revision.actorRole,
+    target.revision.revisionId,
+  );
 }
 
 function assertReference(
@@ -1060,7 +1114,7 @@ export function makeMarketingCanonicalStore<RequestAuthority>(
     const { requestAuthority, selection } = rawInput;
     return yield* config.workspaceStore.resolve(
       { requestAuthority, selection },
-      ({ database, marketingActorId }) =>
+      ({ database, marketingActorId, marketingRole }) =>
         Effect.gen(function* () {
           const object = yield* decodeInput("object", () =>
             kind === "canonical"
@@ -1078,6 +1132,7 @@ export function makeMarketingCanonicalStore<RequestAuthority>(
             operation,
             selection,
             resolvedMarketingActorId: marketingActorId,
+            resolvedMarketingRole: marketingRole,
             object,
             canonicalKey,
           });
@@ -1350,6 +1405,14 @@ export function makeMarketingCanonicalStore<RequestAuthority>(
                     nowIso,
                   );
 
+                database
+                  .prepare(
+                    `INSERT INTO auldric_canonical_role_receipts(
+                       revision_id, actor_id, actor_role, operation, created_at
+                     ) VALUES (?, ?, ?, ?, ?)`,
+                  )
+                  .run(revisionId, marketingActorId, marketingRole, operation, nowIso);
+
                 return readRecordRevision(
                   database,
                   selection,
@@ -1365,12 +1428,13 @@ export function makeMarketingCanonicalStore<RequestAuthority>(
   });
 
   const listInventory: MarketingCanonicalStore<RequestAuthority>["listInventory"] = (input) =>
-    config.workspaceStore.resolve(input, ({ database, marketingActorId }) =>
+    config.workspaceStore.resolve(input, ({ database, marketingActorId, marketingRole }) =>
       Effect.gen(function* () {
         yield* authorize(input.requestAuthority, {
           operation: "list-canonical-inventory",
           selection: input.selection,
           resolvedMarketingActorId: marketingActorId,
+          resolvedMarketingRole: marketingRole,
         });
         return yield* Effect.try({
           try: () => {
@@ -1402,19 +1466,22 @@ export function makeMarketingCanonicalStore<RequestAuthority>(
       const object = yield* decodeInput("object", () =>
         decodeCanonicalObjectIdentity(input.object),
       );
-      return yield* config.workspaceStore.resolve(input, ({ database, marketingActorId }) =>
-        Effect.gen(function* () {
-          yield* authorize(input.requestAuthority, {
-            operation: "read-canonical-object",
-            selection: input.selection,
-            resolvedMarketingActorId: marketingActorId,
-            object,
-          });
-          return yield* Effect.try({
-            try: () => readHeadRecord(database, input.selection, object),
-            catch: (cause) => mapCanonicalCause("read", cause),
-          });
-        }),
+      return yield* config.workspaceStore.resolve(
+        input,
+        ({ database, marketingActorId, marketingRole }) =>
+          Effect.gen(function* () {
+            yield* authorize(input.requestAuthority, {
+              operation: "read-canonical-object",
+              selection: input.selection,
+              resolvedMarketingActorId: marketingActorId,
+              resolvedMarketingRole: marketingRole,
+              object,
+            });
+            return yield* Effect.try({
+              try: () => readHeadRecord(database, input.selection, object),
+              catch: (cause) => mapCanonicalCause("read", cause),
+            });
+          }),
       );
     });
 
@@ -1423,39 +1490,42 @@ export function makeMarketingCanonicalStore<RequestAuthority>(
       const object = yield* decodeInput("object", () =>
         decodeCanonicalObjectIdentity(input.object),
       );
-      return yield* config.workspaceStore.resolve(input, ({ database, marketingActorId }) =>
-        Effect.gen(function* () {
-          yield* authorize(input.requestAuthority, {
-            operation: "list-canonical-revisions",
-            selection: input.selection,
-            resolvedMarketingActorId: marketingActorId,
-            object,
-          });
-          return yield* Effect.try({
-            try: () => {
-              const head = readHeadById(database, object.id);
-              if (head === undefined || head.objectKind !== object.kind) {
-                throw new MarketingCanonicalNotFoundError({ object });
-              }
-              assertSelection(head, input.selection);
-              const rows = database
-                .prepare(
-                  revisionSelect(
-                    `WHERE o.object_id = ? AND o.object_kind = ?
+      return yield* config.workspaceStore.resolve(
+        input,
+        ({ database, marketingActorId, marketingRole }) =>
+          Effect.gen(function* () {
+            yield* authorize(input.requestAuthority, {
+              operation: "list-canonical-revisions",
+              selection: input.selection,
+              resolvedMarketingActorId: marketingActorId,
+              resolvedMarketingRole: marketingRole,
+              object,
+            });
+            return yield* Effect.try({
+              try: () => {
+                const head = readHeadById(database, object.id);
+                if (head === undefined || head.objectKind !== object.kind) {
+                  throw new MarketingCanonicalNotFoundError({ object });
+                }
+                assertSelection(head, input.selection);
+                const rows = database
+                  .prepare(
+                    revisionSelect(
+                      `WHERE o.object_id = ? AND o.object_kind = ?
                      ORDER BY r.version`,
-                  ),
-                )
-                .all(object.id, object.kind) as unknown as ReadonlyArray<CanonicalRevisionRow>;
-              return rows.map((row) => recordFromRow(database, input.selection, row));
-            },
-            catch: (cause) => mapCanonicalCause("list_revisions", cause),
-          });
-        }),
+                    ),
+                  )
+                  .all(object.id, object.kind) as unknown as ReadonlyArray<CanonicalRevisionRow>;
+                return rows.map((row) => recordFromRow(database, input.selection, row));
+              },
+              catch: (cause) => mapCanonicalCause("list_revisions", cause),
+            });
+          }),
       );
     });
 
   const queryFacts: MarketingCanonicalStore<RequestAuthority>["queryFacts"] = (input) =>
-    config.workspaceStore.resolve(input, ({ database, marketingActorId }) =>
+    config.workspaceStore.resolve(input, ({ database, marketingActorId, marketingRole }) =>
       Effect.gen(function* () {
         const key =
           input.key === undefined
@@ -1465,6 +1535,7 @@ export function makeMarketingCanonicalStore<RequestAuthority>(
           operation: "query-canonical-facts",
           selection: input.selection,
           resolvedMarketingActorId: marketingActorId,
+          resolvedMarketingRole: marketingRole,
           ...(key === undefined ? {} : { factKey: key }),
         });
         return yield* Effect.try({
@@ -1474,12 +1545,16 @@ export function makeMarketingCanonicalStore<RequestAuthority>(
                 o.object_kind AS objectKind,
                 r.revision_id AS revisionId,
                 r.version AS revisionVersion,
+                r.actor_id AS actorId,
+                ar.actor_id AS receiptActorId,
+                ar.actor_role AS actorRole,
                 f.fact_key AS factKey,
                 f.value_json AS valueJson,
                 f.value_sha256 AS valueSha256
               FROM auldric_canonical_projection_facts f
               JOIN auldric_canonical_revisions r ON r.revision_id = f.revision_id
               JOIN auldric_canonical_objects o ON o.object_id = r.object_id
+              LEFT JOIN auldric_canonical_role_receipts ar ON ar.revision_id = r.revision_id
               WHERE o.organization_id = ?
                 AND o.project_id = ?
                 AND o.workspace_id = ?
@@ -1495,17 +1570,65 @@ export function makeMarketingCanonicalStore<RequestAuthority>(
                 input.selection.workspaceId,
                 ...(key === undefined ? [] : [key]),
               ) as unknown as ReadonlyArray<CanonicalFactQueryRow>;
-            return rows.map((row) => ({
-              object: decodeCanonicalObjectIdentity({
-                kind: row.objectKind,
-                id: row.objectId,
-              }),
-              revisionId: decodeRevisionId(row.revisionId),
-              version: decodeCanonicalVersion(row.revisionVersion),
-              fact: factFromRow(row, row.revisionId),
-            }));
+            return rows.map((row) => {
+              roleAtActionFromStored(
+                row.actorId,
+                row.receiptActorId,
+                row.actorRole,
+                row.revisionId,
+              );
+              return {
+                object: decodeCanonicalObjectIdentity({
+                  kind: row.objectKind,
+                  id: row.objectId,
+                }),
+                revisionId: decodeRevisionId(row.revisionId),
+                version: decodeCanonicalVersion(row.revisionVersion),
+                fact: factFromRow(row, row.revisionId),
+              };
+            });
           },
           catch: (cause) => mapCanonicalCause("query_facts", cause),
+        });
+      }),
+    );
+
+  const exportSnapshot: MarketingCanonicalStore<RequestAuthority>["exportSnapshot"] = (input) =>
+    config.workspaceStore.resolve(input, ({ database, marketingActorId, marketingRole }) =>
+      Effect.gen(function* () {
+        yield* authorize(input.requestAuthority, {
+          operation: "export-canonical-snapshot",
+          selection: input.selection,
+          resolvedMarketingActorId: marketingActorId,
+          resolvedMarketingRole: marketingRole,
+        });
+        return yield* Effect.try({
+          try: () => {
+            const rows = database
+              .prepare(
+                revisionSelect(
+                  `WHERE o.organization_id = ?
+                     AND o.project_id = ?
+                     AND o.workspace_id = ?
+                     AND o.head_revision_id = r.revision_id
+                     AND o.current_version = r.version
+                   ORDER BY o.object_kind, o.canonical_key, o.object_id`,
+                ),
+              )
+              .all(
+                input.selection.organizationId,
+                input.selection.projectId,
+                input.selection.workspaceId,
+              ) as unknown as ReadonlyArray<CanonicalRevisionRow>;
+            return {
+              format: "auldric-marketing-canonical-v1",
+              selection: input.selection,
+              exportedByActorId: marketingActorId,
+              exportedByRole: marketingRole,
+              records: rows.map((row) => recordFromRow(database, input.selection, row)),
+            } satisfies MarketingCanonicalExportSnapshot;
+          },
+          catch: (cause) => mapCanonicalCause("export_snapshot", cause),
         });
       }),
     );
@@ -1517,5 +1640,13 @@ export function makeMarketingCanonicalStore<RequestAuthority>(
     input,
   ) => writeInput(input, "output");
 
-  return { listInventory, read, listRevisions, queryFacts, write, saveRegisteredOutput };
+  return {
+    listInventory,
+    read,
+    listRevisions,
+    queryFacts,
+    exportSnapshot,
+    write,
+    saveRegisteredOutput,
+  };
 }

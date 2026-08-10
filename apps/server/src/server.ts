@@ -81,6 +81,7 @@ import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import { authHttpApiLayer, environmentAuthenticatedAuthLayer } from "./auth/http.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+import * as AuldricMarketingAuthorization from "./auth/AuldricMarketingAuthorization.ts";
 import {
   connectHttpApiLayer,
   pendingServiceUpdateExists,
@@ -344,9 +345,13 @@ const ProjectFaviconResolverLayerLive = ProjectFaviconResolver.layer.pipe(
   Layer.provide(T3ProjectFileLoader.layer),
 );
 
-const AuthLayerLive = EnvironmentAuth.layer.pipe(
+const EnvironmentAuthLayerLive = EnvironmentAuth.layer.pipe(
   Layer.provideMerge(PersistenceLayerLive),
   Layer.provide(ServerSecretStore.layer),
+);
+
+const AuthLayerLive = AuldricMarketingAuthorization.layer.pipe(
+  Layer.provideMerge(EnvironmentAuthLayerLive),
 );
 
 const CloudManagedEndpointRuntimeLive = Layer.mergeAll(

@@ -45,6 +45,7 @@ import {
   MarketingSourceId,
   MarketingWorkflowInstanceId,
   MarketingWorkspaceId,
+  type MarketingWorkspaceRole,
   T3ActorIssuer,
   T3ActorSubject,
   type MarketingWorkspaceSelection,
@@ -101,6 +102,7 @@ const allContentOperations: ReadonlySet<MarketingCanonicalContentOperation> = ne
   "list-canonical-inventory",
   "list-canonical-revisions",
   "query-canonical-facts",
+  "export-canonical-snapshot",
   "read-canonical-object",
   "create-source",
   "edit-source",
@@ -130,6 +132,7 @@ interface TestAuthorityGrant {
   readonly workspacePermissions: ReadonlySet<MarketingWorkspacePermission>;
   readonly contentOperations: ReadonlySet<MarketingCanonicalContentOperation>;
   readonly organizationId?: MarketingOrganizationId;
+  readonly invitedRole: MarketingWorkspaceRole;
 }
 
 const authorityGrants = new WeakMap<object, TestAuthorityGrant>();
@@ -139,6 +142,7 @@ function requestAuthority(
   workspacePermissions: ReadonlySet<MarketingWorkspacePermission> = allWorkspacePermissions,
   contentOperations: ReadonlySet<MarketingCanonicalContentOperation> = allContentOperations,
   organizationId?: MarketingOrganizationId,
+  invitedRole: MarketingWorkspaceRole = "viewer",
 ): TestRequestAuthority {
   const authority = {} as TestRequestAuthority;
   authorityGrants.set(authority, {
@@ -148,6 +152,7 @@ function requestAuthority(
     },
     workspacePermissions,
     contentOperations,
+    invitedRole,
     ...(organizationId === undefined ? {} : { organizationId }),
   });
   return authority;
@@ -283,6 +288,21 @@ function makeStores(
       if (
         grant === undefined ||
         !grant.workspacePermissions.has(requirement.permission) ||
+        (requirement.permission === "join-existing-organization" &&
+          requirement.requestedRole !== grant.invitedRole) ||
+        (grant.organizationId !== undefined &&
+          grant.organizationId !== requirement.selection.organizationId)
+      ) {
+        return Effect.fail(
+          new MarketingActorResolutionError({ reason: "request_authority_rejected" }),
+        );
+      }
+      return Effect.succeed(grant.actor);
+    },
+    authorizeRoleAdministration: (authority, requirement) => {
+      const grant = authorityGrants.get(authority);
+      if (
+        grant === undefined ||
         (grant.organizationId !== undefined &&
           grant.organizationId !== requirement.selection.organizationId)
       ) {
@@ -512,6 +532,24 @@ describe("canonical Marketing organization store", () => {
           reviewReferences: artifactV1.reviewReferences,
           decisionReferences: artifactV1.decisionReferences,
         });
+        yield* firstFactory.workspaceStore.assignMembershipRole({
+          requestAuthority: ownerAuthority,
+          selection: owner.selection,
+          targetMarketingActorId: memberBinding.marketingActorId,
+          role: "editor",
+        });
+        const artifactV3 = yield* firstFactory.canonicalStore.write({
+          ...baseWrite(memberAuthority, owner.selection, 70),
+          object: artifactObject,
+          canonicalKey: artifactV1.canonicalKey,
+          expectedVersion: MarketingExpectedVersion.make(2),
+          schema: ref("artifact/basic"),
+          payload: { value: "member revision after role change" },
+          scope: artifactV1.scope,
+          sourceLineage: artifactV1.sourceLineage,
+          reviewReferences: artifactV1.reviewReferences,
+          decisionReferences: artifactV1.decisionReferences,
+        });
         const output = yield* firstFactory.canonicalStore.saveRegisteredOutput({
           ...baseWrite(ownerAuthority, owner.selection, 8),
           object: outputObject,
@@ -538,7 +576,11 @@ describe("canonical Marketing organization store", () => {
         assert.equal(plan.sourceLineage[0]?.sourceId, source.object.id);
         assert.equal(artifactV2.version, 2);
         assert.equal(artifactV2.actorId, memberBinding.marketingActorId);
+        assert.equal(artifactV2.actorRole, "viewer");
+        assert.equal(artifactV3.actorRole, "editor");
         assert.equal(artifactV1.actorId, ownerBinding.marketingActorId);
+        assert.equal(artifactV1.actorRole, "approver");
+        assert.equal(review.actorRole, "viewer");
         assert.deepEqual(output.projection?.revision, {
           revisionId: artifactV1.revisionId,
           version: artifactV1.version,
@@ -555,6 +597,24 @@ describe("canonical Marketing organization store", () => {
         });
         assert.deepEqual(memberInventory, ownerInventory);
         assert.equal(ownerInventory.length, 7);
+
+        const exported = yield* secondFactory.canonicalStore.exportSnapshot({
+          requestAuthority: memberAuthority,
+          selection: owner.selection,
+        });
+        assert.equal(exported.format, "auldric-marketing-canonical-v1");
+        assert.deepEqual(exported.selection, owner.selection);
+        assert.equal(exported.exportedByActorId, memberBinding.marketingActorId);
+        assert.equal(exported.exportedByRole, "editor");
+        assert.equal(exported.records.length, ownerInventory.length);
+        assert.equal(
+          exported.records.find(({ object }) => object.id === artifactObject.id)?.revisionId,
+          artifactV3.revisionId,
+        );
+        assert.equal(
+          exported.records.find(({ object }) => object.id === sourceObject.id)?.revisionId,
+          sourceV2.revisionId,
+        );
 
         const ownerFacts = yield* secondFactory.canonicalStore.queryFacts({
           requestAuthority: ownerAuthority,
@@ -664,18 +724,27 @@ describe("canonical Marketing organization store", () => {
           ownerHistory.map((revision) => ({
             version: revision.version,
             actorId: revision.actorId,
+            actorRole: revision.actorRole,
             payload: revision.payload,
           })),
           [
             {
               version: MarketingCanonicalVersion.make(1),
               actorId: ownerBinding.marketingActorId,
+              actorRole: "approver",
               payload: { value: "value-6" },
             },
             {
               version: MarketingCanonicalVersion.make(2),
               actorId: memberBinding.marketingActorId,
+              actorRole: "viewer",
               payload: { value: "member revision" },
+            },
+            {
+              version: MarketingCanonicalVersion.make(3),
+              actorId: memberBinding.marketingActorId,
+              actorRole: "editor",
+              payload: { value: "member revision after role change" },
             },
           ],
         );
@@ -686,6 +755,13 @@ describe("canonical Marketing organization store", () => {
           immutableDatabase
             .prepare(
               "UPDATE auldric_canonical_revisions SET payload_json = '{}' WHERE revision_id = ?",
+            )
+            .run(artifactV1.revisionId),
+        );
+        assert.throws(() =>
+          immutableDatabase
+            .prepare(
+              "UPDATE auldric_canonical_role_receipts SET actor_role = 'viewer' WHERE revision_id = ?",
             )
             .run(artifactV1.revisionId),
         );
@@ -707,6 +783,9 @@ describe("canonical Marketing organization store", () => {
               requirement.operation === "query-canonical-facts" &&
               requirement.factKey === MarketingCanonicalFactKey.make("source/coverage"),
           ),
+        );
+        assert.isTrue(
+          observed.some((requirement) => requirement.operation === "export-canonical-snapshot"),
         );
         assert.isTrue(
           observed.every(
@@ -1202,7 +1281,7 @@ describe("canonical Marketing organization store", () => {
     }),
   );
 
-  it.effect("rejects an interrupted v1-to-v2 migration without partial activation", () =>
+  it.effect("rejects an interrupted v1-to-v3 migration without partial activation", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(now.epochMilliseconds);
       const root = makeRoot();
@@ -1214,12 +1293,13 @@ describe("canonical Marketing organization store", () => {
       const database = new NodeSqlite.DatabaseSync(databasePath);
       database.exec(`
         PRAGMA foreign_keys = OFF;
+        DROP TABLE auldric_canonical_role_receipts;
         DROP TABLE auldric_canonical_idempotency;
         DROP TABLE auldric_canonical_projection_facts;
         DROP TABLE auldric_canonical_revision_references;
         DROP TABLE auldric_canonical_revisions;
         DROP TABLE auldric_canonical_objects;
-        DELETE FROM auldric_organization_schema_migrations WHERE version = 2;
+        DELETE FROM auldric_organization_schema_migrations WHERE version >= 2;
         CREATE TABLE auldric_canonical_objects(interrupted TEXT NOT NULL);
       `);
       database.close();
@@ -1279,6 +1359,114 @@ describe("canonical Marketing organization store", () => {
       if (failure._tag === "MarketingWorkspaceUnavailableError") {
         assert.equal(failure.reason, "workspace_database_schema_stale");
       }
+    }),
+  );
+
+  it.effect("rejects a missing role-at-action receipt without repairing it", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now.epochMilliseconds);
+      const root = makeRoot();
+      const ownerAuthority = requestAuthority(52);
+      const owner = bootstrapInput(52, ownerAuthority);
+      const stores = makeStores(root);
+      yield* stores.workspaceStore.bootstrap(owner);
+      const sourceId = MarketingSourceId.make(`msrc_${uuid(52)}`);
+      const written = yield* stores.canonicalStore.write({
+        ...baseWrite(ownerAuthority, owner.selection, 52),
+        object: { kind: "source", id: sourceId },
+        canonicalKey: MarketingCanonicalKey.make("sources/missing-role-receipt"),
+        schema: ref("source/basic"),
+      });
+      const databasePath = organizationWorkspaceDatabasePath(root, owner.selection.organizationId);
+      const database = new NodeSqlite.DatabaseSync(databasePath);
+      database.exec(`
+        DROP TRIGGER auldric_canonical_role_receipts_immutable_delete;
+        DELETE FROM auldric_canonical_role_receipts;
+        CREATE TRIGGER auldric_canonical_role_receipts_immutable_delete
+        BEFORE DELETE ON auldric_canonical_role_receipts
+        BEGIN
+          SELECT RAISE(ABORT, 'canonical role receipts are immutable');
+        END;
+      `);
+      database.close();
+
+      const failure = yield* stores.canonicalStore
+        .listInventory({
+          requestAuthority: ownerAuthority,
+          selection: owner.selection,
+        })
+        .pipe(Effect.flip);
+      assert.equal(failure._tag, "MarketingCanonicalValidationError");
+      const searchFailure = yield* stores.canonicalStore
+        .queryFacts({
+          requestAuthority: ownerAuthority,
+          selection: owner.selection,
+        })
+        .pipe(Effect.flip);
+      assert.equal(searchFailure._tag, "MarketingCanonicalValidationError");
+      const exportFailure = yield* stores.canonicalStore
+        .exportSnapshot({
+          requestAuthority: ownerAuthority,
+          selection: owner.selection,
+        })
+        .pipe(Effect.flip);
+      assert.equal(exportFailure._tag, "MarketingCanonicalValidationError");
+      const referenceFailure = yield* stores.canonicalStore
+        .write({
+          ...baseWrite(ownerAuthority, owner.selection, 53),
+          object: { kind: "artifact", id: MarketingArtifactId.make(`mart_${uuid(53)}`) },
+          canonicalKey: MarketingCanonicalKey.make("artifacts/corrupt-source-reference"),
+          schema: ref("artifact/basic"),
+          sourceLineage: [
+            {
+              sourceId,
+              revision: { revisionId: written.revisionId, version: written.version },
+            },
+          ],
+        })
+        .pipe(Effect.flip);
+      assert.equal(referenceFailure._tag, "MarketingCanonicalValidationError");
+
+      const inspection = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
+      assert.isUndefined(
+        inspection
+          .prepare("SELECT 1 FROM auldric_canonical_role_receipts WHERE revision_id = ?")
+          .get(written.revisionId),
+      );
+      inspection.close();
+    }),
+  );
+
+  it.effect("marks pre-role canonical history as legacy-unrecorded during v2 migration", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now.epochMilliseconds);
+      const root = makeRoot();
+      const ownerAuthority = requestAuthority(54);
+      const owner = bootstrapInput(54, ownerAuthority);
+      const stores = makeStores(root);
+      yield* stores.workspaceStore.bootstrap(owner);
+      const written = yield* stores.canonicalStore.write({
+        ...baseWrite(ownerAuthority, owner.selection, 54),
+        object: { kind: "source", id: MarketingSourceId.make(`msrc_${uuid(54)}`) },
+        canonicalKey: MarketingCanonicalKey.make("sources/pre-role-history"),
+        schema: ref("source/basic"),
+      });
+      const databasePath = organizationWorkspaceDatabasePath(root, owner.selection.organizationId);
+      const database = new NodeSqlite.DatabaseSync(databasePath);
+      database.exec(`
+        DROP TRIGGER auldric_canonical_role_receipts_immutable_delete;
+        DROP TRIGGER auldric_canonical_role_receipts_immutable_update;
+        DROP TABLE auldric_canonical_role_receipts;
+        DELETE FROM auldric_organization_schema_migrations WHERE version = 3;
+      `);
+      database.close();
+
+      const migrated = yield* makeStores(root).canonicalStore.read({
+        requestAuthority: ownerAuthority,
+        selection: owner.selection,
+        object: written.object,
+      });
+      assert.equal(migrated.actorRole, "legacy-unrecorded");
     }),
   );
 

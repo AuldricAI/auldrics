@@ -1,9 +1,9 @@
 # Marketing data and evidence
 
-This document preserves the ownership rules for issues #5, #6, #8, and #9. Issues #5 and #8 now
-provide the isolated identity-routing, physical organization-database, and canonical Marketing
-content foundations. The production T3 request-authority/role composition (#6) and evidence path
-(#9) remain pending.
+This document preserves the ownership rules for issues #5, #6, #8, and #9. Issues #5, #6, and #8
+now provide the isolated identity-routing, physical organization-database, server request-authority
+and role composition, and canonical Marketing content foundations. The evidence path (#9) remains
+pending.
 
 ## Implemented issue #5 boundary
 
@@ -23,17 +23,24 @@ content foundations. The production T3 request-authority/role composition (#6) a
   retained T3 reference values. Retained actor mappings are global identity routes, not active
   organization membership.
 
-## Implemented issue #8 boundary
+## Implemented issues #6 and #8 boundary
 
-- Organization schema v2 upgrades exact v1 transactionally and adds canonical heads, immutable
-  revisions, normalized source/review/decision revision edges, and idempotency receipts.
+- Control schema v2 upgrades legacy memberships to viewer, validates exact role DDL, and rejects
+  added membership triggers or views. Organization schema v3 advances through the exact canonical
+  v2 schema and adds immutable role-at-action receipts. Migrated pre-v3 revisions use
+  `legacy-unrecorded`; migration never invents a historical viewer or privileged role.
+- A server-held recovery capability binds one exact workspace and actor. It can promote that active
+  actor only when a migrated organization has zero active approvers. Ordinary principals cannot
+  invoke recovery, and demoting or revoking the final active approver fails closed.
 - Sources, workflow instances, plans, artifact heads/revisions, saved outputs, reviews, decisions,
   and next actions are read and written only through the resolved physical organization database.
 - Every write carries an expected version, idempotency key, canonical claim, actor reference,
   schema reference, and relevant definition, workflow, environment, lineage, review, decision, or
   registered-renderer references. Success is the committed database read-back.
-- A separate injected content-operation authorizer composes with #5 resolution. It neither expands
-  lifecycle permissions nor accepts a wire actor. Issue #6 still owns the production role adapter.
+- A separate content-operation authorizer composes with #5 resolution. It neither expands
+  lifecycle permissions nor accepts a wire actor. The server adapter revalidates native session and
+  sidecar actor on every operation, then applies the viewer/editor/reviewer/approver matrix while
+  the organization store holds the membership lock through the database operation.
 - Schema, definition, and renderer references must be accepted by an injected registry. This store
   does not invent issue #19's catalogs or renderers.
 - The same registry derives normalized projection facts from validated payloads. Facts are
@@ -41,10 +48,14 @@ content foundations. The production T3 request-authority/role composition (#6) a
   never caller-authored; issue #19 still owns their concrete keys and rollup meaning.
 - Registered outputs are revisioned under saved-output identities and may project an exact
   canonical revision; they cannot overwrite artifact heads or chain through another saved output.
+- The canonical snapshot export reads every current head under the same membership lock and
+  per-operation actor revalidation. Its result identifies the exporting actor and role; there is no
+  detached authorization preflight that can race a reassignment or revocation.
 
-This is canonical persistence, conflict, and read-back infrastructure. It is not proof that the #9
-evidence compiler, #11 consequential audit, #18 Day 0 kernel, or #19 workflow/artifact catalogs
-exist.
+This is canonical persistence, conflict, read-back, and authorization infrastructure. It is not
+proof that a production invitation flow, Marketing RPC/UI, general full-text search, rendered or
+share export, #9 evidence compiler, #11 full consequential audit, #18 Day 0 kernel, or #19
+workflow/artifact catalogs exist.
 
 ## Ownership target
 

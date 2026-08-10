@@ -23,6 +23,7 @@ import {
   T3ActorIssuer,
   T3ActorSubject,
   type MarketingActorId,
+  type MarketingWorkspaceRole,
   type MarketingWorkspaceSelection,
 } from "./identity.ts";
 import { MarketingActorResolutionError } from "./errors.ts";
@@ -83,6 +84,9 @@ interface AuthorityGrant {
   readonly actor: MarketingAuthorizedActorIdentity;
   readonly permissions: ReadonlySet<MarketingWorkspacePermission>;
   readonly organizationId?: MarketingOrganizationId;
+  readonly invitedRole: MarketingWorkspaceRole;
+  readonly roleAdministration: boolean;
+  readonly legacyRecovery: boolean;
 }
 
 const authorityGrants = new WeakMap<object, AuthorityGrant>();
@@ -91,6 +95,9 @@ function requestAuthority(
   seed: number,
   permissions: ReadonlySet<MarketingWorkspacePermission> = allPermissions,
   organizationId?: MarketingOrganizationId,
+  invitedRole: MarketingWorkspaceRole = "viewer",
+  roleAdministration = true,
+  legacyRecovery = false,
 ): TestRequestAuthority {
   const authority = {} as TestRequestAuthority;
   authorityGrants.set(authority, {
@@ -99,6 +106,9 @@ function requestAuthority(
       subject: T3ActorSubject.make(`user_${seed}`),
     },
     permissions,
+    invitedRole,
+    roleAdministration,
+    legacyRecovery,
     ...(organizationId === undefined ? {} : { organizationId }),
   });
   return authority;
@@ -113,6 +123,23 @@ function makeStore(root: string, observed: Array<MarketingWorkspaceAuthorization
       if (
         grant === undefined ||
         !grant.permissions.has(requirement.permission) ||
+        (requirement.permission === "join-existing-organization" &&
+          requirement.requestedRole !== grant.invitedRole) ||
+        (grant.organizationId !== undefined &&
+          grant.organizationId !== requirement.selection.organizationId)
+      ) {
+        return Effect.fail(
+          new MarketingActorResolutionError({ reason: "request_authority_rejected" }),
+        );
+      }
+      return Effect.succeed(grant.actor);
+    },
+    authorizeRoleAdministration: (authority, requirement) => {
+      const grant = authorityGrants.get(authority);
+      if (
+        grant === undefined ||
+        !grant.roleAdministration ||
+        (requirement.operation === "recover-legacy-approver" && !grant.legacyRecovery) ||
         (grant.organizationId !== undefined &&
           grant.organizationId !== requirement.selection.organizationId)
       ) {
@@ -393,7 +420,7 @@ describe("organization Marketing workspace store", () => {
       yield* TestClock.setTime(now.epochMilliseconds);
       const store = makeStore(makeRoot());
       const owner = bootstrapInput(9);
-      yield* store.bootstrap(owner);
+      const ownerBinding = yield* store.bootstrap(owner);
       const invitation = requestAuthority(
         10,
         new Set<MarketingWorkspacePermission>(["join-existing-organization"]),
@@ -403,6 +430,62 @@ describe("organization Marketing workspace store", () => {
         requestAuthority: invitation,
         selection: owner.selection,
       });
+      const viewerWithProductionPorts = requestAuthority(
+        10,
+        new Set<MarketingWorkspacePermission>(["resolve-workspace", "revoke-membership"]),
+        owner.selection.organizationId,
+      );
+      const viewerRevoke = yield* store
+        .revokeMembership({
+          requestAuthority: viewerWithProductionPorts,
+          selection: owner.selection,
+          targetMarketingActorId: ownerBinding.marketingActorId,
+        })
+        .pipe(Effect.flip);
+      assert.equal(viewerRevoke._tag, "MarketingActorResolutionError");
+      const viewerPromotion = yield* store
+        .assignMembershipRole({
+          requestAuthority: viewerWithProductionPorts,
+          selection: owner.selection,
+          targetMarketingActorId: member.marketingActorId,
+          role: "approver",
+        })
+        .pipe(Effect.flip);
+      assert.equal(viewerPromotion._tag, "MarketingActorResolutionError");
+
+      const otherOrganizationProbe = yield* store
+        .revokeMembership({
+          requestAuthority: requestAuthority(
+            10,
+            new Set<MarketingWorkspacePermission>(["revoke-membership"]),
+          ),
+          selection: {
+            ...selection(99),
+            projectId: owner.selection.projectId,
+            workspaceId: owner.selection.workspaceId,
+          },
+          targetMarketingActorId: ownerBinding.marketingActorId,
+        })
+        .pipe(Effect.flip);
+      assert.equal(otherOrganizationProbe._tag, "MarketingActorResolutionError");
+      if (otherOrganizationProbe._tag === "MarketingActorResolutionError") {
+        assert.equal(otherOrganizationProbe.reason, "request_authority_rejected");
+      }
+
+      const missingWorkspaceProbe = yield* store
+        .revokeMembership({
+          requestAuthority: requestAuthority(
+            11,
+            new Set<MarketingWorkspacePermission>(["revoke-membership"]),
+          ),
+          selection: selection(100),
+          targetMarketingActorId: ownerBinding.marketingActorId,
+        })
+        .pipe(Effect.flip);
+      assert.equal(missingWorkspaceProbe._tag, "MarketingActorResolutionError");
+      if (missingWorkspaceProbe._tag === "MarketingActorResolutionError") {
+        assert.equal(missingWorkspaceProbe.reason, "request_authority_rejected");
+      }
 
       const unprivileged = requestAuthority(
         9,
@@ -454,6 +537,17 @@ describe("organization Marketing workspace store", () => {
       const store = makeStore(makeRoot());
       const owner = bootstrapInput(91);
       const binding = yield* store.bootstrap(owner);
+      const recoveryApprover = requestAuthority(
+        92,
+        new Set<MarketingWorkspacePermission>(["join-existing-organization"]),
+        owner.selection.organizationId,
+        "approver",
+      );
+      yield* store.join({
+        requestAuthority: recoveryApprover,
+        selection: owner.selection,
+        role: "approver",
+      });
 
       assert.isTrue(
         yield* store.revokeMembership({
@@ -1035,7 +1129,7 @@ describe("organization Marketing workspace store", () => {
       }),
   );
 
-  it.effect("treats an empty organization database as v0 and repeats exact v2 safely", () =>
+  it.effect("treats an empty organization database as v0 and repeats exact v3 safely", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(now.epochMilliseconds);
       const root = makeRoot();
@@ -1062,8 +1156,115 @@ describe("organization Marketing workspace store", () => {
         .prepare("SELECT COUNT(*) AS count FROM auldric_organization_schema_migrations")
         .get() as unknown as { readonly count: number };
       organization.close();
-      assert.equal(controlMigrations.count, 1);
-      assert.equal(organizationMigrations.count, 2);
+      assert.equal(controlMigrations.count, 2);
+      assert.equal(organizationMigrations.count, 3);
+    }),
+  );
+
+  it.effect("migrates legacy memberships to viewer and rejects role-schema tampering", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now.epochMilliseconds);
+      const root = makeRoot();
+      const store = makeStore(root);
+      const owner = bootstrapInput(140);
+      const binding = yield* store.bootstrap(owner);
+      const controlPath = NodePath.join(root, "control.sqlite");
+      const legacy = new NodeSqlite.DatabaseSync(controlPath);
+      legacy.exec(`
+        PRAGMA foreign_keys = OFF;
+        ALTER TABLE marketing_organization_memberships
+        RENAME TO marketing_organization_memberships_v2;
+        CREATE TABLE marketing_organization_memberships (
+          organization_id TEXT NOT NULL REFERENCES marketing_organizations(id),
+          marketing_actor_id TEXT NOT NULL REFERENCES marketing_actors(id),
+          status TEXT NOT NULL CHECK (status IN ('active', 'revoked')),
+          bound_at TEXT NOT NULL,
+          revoked_at TEXT,
+          PRIMARY KEY (organization_id, marketing_actor_id)
+        );
+        INSERT INTO marketing_organization_memberships(
+          organization_id, marketing_actor_id, status, bound_at, revoked_at
+        )
+        SELECT organization_id, marketing_actor_id, status, bound_at, revoked_at
+        FROM marketing_organization_memberships_v2;
+        DROP TABLE marketing_organization_memberships_v2;
+        DELETE FROM auldric_control_schema_migrations WHERE version = 2;
+      `);
+      legacy.close();
+
+      const reopened = makeStore(root);
+      yield* reopened.initialize();
+      assert.equal(
+        yield* reopened.resolve(
+          { requestAuthority: owner.requestAuthority, selection: owner.selection },
+          ({ marketingRole }) => Effect.succeed(marketingRole),
+        ),
+        "viewer",
+      );
+      const untrustedRecovery = yield* reopened
+        .recoverLegacyApprover({
+          requestAuthority: owner.requestAuthority,
+          selection: owner.selection,
+          targetMarketingActorId: binding.marketingActorId,
+        })
+        .pipe(Effect.flip);
+      assert.equal(untrustedRecovery._tag, "MarketingActorResolutionError");
+      const recoveryAuthority = requestAuthority(
+        140,
+        allPermissions,
+        owner.selection.organizationId,
+        "viewer",
+        true,
+        true,
+      );
+      assert.equal(
+        (yield* reopened.recoverLegacyApprover({
+          requestAuthority: recoveryAuthority,
+          selection: owner.selection,
+          targetMarketingActorId: binding.marketingActorId,
+        })).marketingRole,
+        "approver",
+      );
+
+      const tampered = new NodeSqlite.DatabaseSync(controlPath);
+      tampered.exec(`
+        CREATE TRIGGER unauthorized_membership_promotion
+        AFTER UPDATE ON marketing_organization_memberships
+        BEGIN
+          UPDATE marketing_organization_memberships SET role = 'approver'
+          WHERE organization_id = NEW.organization_id
+            AND marketing_actor_id = NEW.marketing_actor_id;
+        END;
+      `);
+      tampered.close();
+      const schemaFailure = yield* makeStore(root).initialize().pipe(Effect.flip);
+      assert.equal(schemaFailure._tag, "MarketingWorkspaceStoreError");
+      const inspection = new NodeSqlite.DatabaseSync(controlPath, { readOnly: true });
+      assert.isDefined(
+        inspection
+          .prepare("SELECT 1 FROM sqlite_schema WHERE name = 'unauthorized_membership_promotion'")
+          .get(),
+      );
+      inspection.close();
+
+      const corrupt = new NodeSqlite.DatabaseSync(controlPath);
+      corrupt.exec(
+        "DROP TRIGGER unauthorized_membership_promotion; PRAGMA ignore_check_constraints = ON;",
+      );
+      corrupt
+        .prepare(
+          `UPDATE marketing_organization_memberships SET role = 'owner'
+           WHERE organization_id = ? AND marketing_actor_id = ?`,
+        )
+        .run(owner.selection.organizationId, binding.marketingActorId);
+      corrupt.close();
+      const corruptRole = yield* makeStore(root)
+        .resolve(
+          { requestAuthority: owner.requestAuthority, selection: owner.selection },
+          () => Effect.void,
+        )
+        .pipe(Effect.flip);
+      assert.equal(corruptRole._tag, "MarketingWorkspaceStoreError");
     }),
   );
 
@@ -1079,7 +1280,7 @@ describe("organization Marketing workspace store", () => {
       );
       control
         .prepare(
-          "INSERT INTO auldric_control_schema_migrations(version, applied_at) VALUES (2, 'future')",
+          "INSERT INTO auldric_control_schema_migrations(version, applied_at) VALUES (3, 'future')",
         )
         .run();
       control.close();
@@ -1099,7 +1300,7 @@ describe("organization Marketing workspace store", () => {
 
       const forwardRoot = makeRoot();
       const forwardInput = bootstrapInput(15);
-      createOrganizationSchemaV1(forwardRoot, forwardInput.selection, [1, 2]);
+      createOrganizationSchemaV1(forwardRoot, forwardInput.selection, [1, 2, 3, 4]);
       const forward = yield* makeStore(forwardRoot).backfill(forwardInput).pipe(Effect.flip);
       assert.equal(forward._tag, "MarketingWorkspaceUnavailableError");
       if (forward._tag === "MarketingWorkspaceUnavailableError") {

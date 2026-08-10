@@ -14,7 +14,7 @@ import {
 } from "./check-t3-baseline.ts";
 
 const generatedLockfileVerification =
-  "pnpm --filter=@auldric/public... --filter=@auldric/marketing-domain... install --frozen-lockfile --offline && pnpm --filter @auldric/public --filter @auldric/marketing-domain test";
+  "pnpm --filter=@auldric/public... --filter=@auldric/marketing-domain... --filter=t3... install --frozen-lockfile --offline && pnpm --filter @auldric/public --filter @auldric/marketing-domain test && pnpm --dir apps/server test src/auth/AuldricMarketingAuthorization.test.ts";
 
 function git(root: string, ...args: ReadonlyArray<string>): string {
   return NodeChildProcess.execFileSync("git", ["-C", root, ...args], {
@@ -475,7 +475,7 @@ it("executes generated distribution verification as closed pnpm argv without a s
       },
     });
 
-    assert.equal(invocations.length, 2);
+    assert.equal(invocations.length, 3);
     assert.deepEqual(
       invocations.map(({ step }) => step),
       [
@@ -484,6 +484,7 @@ it("executes generated distribution verification as closed pnpm argv without a s
           args: [
             "--filter=@auldric/public...",
             "--filter=@auldric/marketing-domain...",
+            "--filter=t3...",
             "install",
             "--frozen-lockfile",
             "--offline",
@@ -493,6 +494,11 @@ it("executes generated distribution verification as closed pnpm argv without a s
         {
           command: "pnpm",
           args: ["--filter", "@auldric/public", "--filter", "@auldric/marketing-domain", "test"],
+          shell: false,
+        },
+        {
+          command: "pnpm",
+          args: ["--dir", "apps/server", "test", "src/auth/AuldricMarketingAuthorization.test.ts"],
           shell: false,
         },
       ],

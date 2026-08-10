@@ -8,7 +8,9 @@ import * as NodeURL from "node:url";
 const canonicalUpstreamRepository = "https://github.com/pingdotgg/t3code.git";
 const defaultConfigPath = ".auldric/t3-baseline.json";
 const generatedLockfileVerification =
-  "pnpm --filter=@auldric/public... --filter=@auldric/marketing-domain... install --frozen-lockfile --offline && pnpm --filter @auldric/public --filter @auldric/marketing-domain test";
+  "pnpm --filter=@auldric/public... --filter=@auldric/marketing-domain... --filter=t3... install --frozen-lockfile --offline && pnpm --filter @auldric/public --filter @auldric/marketing-domain test && pnpm --dir apps/server test src/auth/AuldricMarketingAuthorization.test.ts";
+const marketingAuthorizationVerification =
+  "pnpm --dir apps/server test src/auth/AuldricMarketingAuthorization.test.ts && pnpm --dir apps/server typecheck";
 const generatedDistributionTests = new Map<string, string>([
   ["pnpm-lock.yaml", generatedLockfileVerification],
 ]);
@@ -28,6 +30,7 @@ const declaredBaselineTests = new Map<string, ReadonlyArray<DeclaredCommandStep>
         args: [
           "--filter=@auldric/public...",
           "--filter=@auldric/marketing-domain...",
+          "--filter=t3...",
           "install",
           "--frozen-lockfile",
           "--offline",
@@ -37,6 +40,26 @@ const declaredBaselineTests = new Map<string, ReadonlyArray<DeclaredCommandStep>
       {
         command: "pnpm",
         args: ["--filter", "@auldric/public", "--filter", "@auldric/marketing-domain", "test"],
+        shell: false,
+      },
+      {
+        command: "pnpm",
+        args: ["--dir", "apps/server", "test", "src/auth/AuldricMarketingAuthorization.test.ts"],
+        shell: false,
+      },
+    ],
+  ],
+  [
+    marketingAuthorizationVerification,
+    [
+      {
+        command: "pnpm",
+        args: ["--dir", "apps/server", "test", "src/auth/AuldricMarketingAuthorization.test.ts"],
+        shell: false,
+      },
+      {
+        command: "pnpm",
+        args: ["--dir", "apps/server", "typecheck"],
         shell: false,
       },
     ],
