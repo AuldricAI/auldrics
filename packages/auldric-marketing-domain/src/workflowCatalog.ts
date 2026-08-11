@@ -762,7 +762,7 @@ const marketingStepArtifactDefinitions: ReadonlyArray<MarketingStepArtifactDefin
       "ms_marketing_strategy_canvas",
       "required",
       1,
-      "need:text,category:text,promise:text,alternatives:text,differentiation:text,proof:text,claim_risk:text",
+      "target:text,need:text,category:text,promise:text,alternatives:text,differentiation:text,proof:text,claim_risk:text",
     ),
     step(
       "marketing_strategy",
@@ -1829,7 +1829,7 @@ const marketingWorkflowGoldenRows = deepFreeze(
 );
 
 export const MARKETING_WORKFLOW_GOLDEN_MANIFEST_SHA256 =
-  "3f42f42646dc85034e6bd51a894b13925085364b7c5bfdb53c4a1d5115f4ef44" as const;
+  "3308a7622df0bf654603ca614b365037a5af86b5adbe080a242f8928ea7445c2" as const;
 
 const marketingWorkflowGoldenManifest: MarketingWorkflowGoldenManifest = deepFreeze({
   format: "auldric-marketing-workflow-golden-manifest-v1",

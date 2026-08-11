@@ -89,7 +89,7 @@ describe("Marketing workflow transaction contract", () => {
           strength: "direct",
           relation: "support",
           confidence: "high",
-          affectedFieldPaths: ["extension.records[0]"],
+          affectedFieldPaths: [`extension.records[0].fields.${artifact.fields[0]!.key}`],
           counterEvidenceClaimKeys: [],
         },
       ],

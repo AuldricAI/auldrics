@@ -178,10 +178,11 @@ rollup.
 
 Artifact revisions carry the exact registered workflow, stage, artifact, family, renderer, and
 stage-decision rule snapshot needed to reproduce a historical projection. Payload validation
-rejects unknown fields, flat scalar substitutions, unregistered enum values, unqualified claims,
-duplicate evidence or assumption references, fabricated snapshots, phantom lineage, and inexact
-rollups. Content readiness, evidence freshness, and review acceptance remain separate axes. Only
-the versioned stage-decision projection composes them.
+rejects unknown fields, flat scalar substitutions, unregistered enum values, unqualified claims or
+decisions, affected paths outside the registered profile, duplicate evidence or assumption
+references, fabricated snapshots, phantom lineage, and inexact rollups. Content readiness,
+evidence freshness, and review acceptance remain separate axes. Only the versioned stage-decision
+projection composes them.
 
 This core is intentionally not activated, registered with the canonical store, or server-served.
 It exports no canonical schema handler, database-verifier implementation, transaction capability,

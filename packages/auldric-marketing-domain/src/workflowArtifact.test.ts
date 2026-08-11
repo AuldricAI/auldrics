@@ -2,6 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 
 import { assert, describe, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 
 import { MarketingCanonicalVersion } from "./canonical.ts";
 import {
@@ -233,6 +234,7 @@ const payloadFor = (
   const sources =
     options.sources ?? (artifact.family === "dashboard" ? [source(1), source(2)] : [source(1)]);
   const evidenceClaimKey = "primary-evidence";
+  const affectedFieldPath = `extension.records[0].fields.${artifact.fields[0]!.key}`;
   const hasCorroboration =
     artifact.sourceFloor.minimumCorroboratedEvidenceClaims > 0 && sources.length >= 2;
   const evidenceClaimKeys =
@@ -273,7 +275,7 @@ const payloadFor = (
               strength: "direct",
               relation: "support",
               confidence: "high",
-              affectedFieldPaths: ["extension.records[0]"],
+              affectedFieldPaths: [affectedFieldPath],
               counterEvidenceClaimKeys: [],
             },
             ...(hasCorroboration
@@ -285,7 +287,7 @@ const payloadFor = (
                     strength: "corroborated" as const,
                     relation: "support" as const,
                     confidence: "high" as const,
-                    affectedFieldPaths: ["extension.records[0]"],
+                    affectedFieldPaths: [affectedFieldPath],
                     counterEvidenceClaimKeys: [],
                   },
                 ]
@@ -335,7 +337,7 @@ const payloadFor = (
               statement: "The record remains provisional.",
               basis: "Required sources are pending.",
               confidence: "low" as const,
-              affectedFieldPaths: ["extension.records[0]"],
+              affectedFieldPaths: [affectedFieldPath],
             },
           ],
         }
@@ -544,6 +546,37 @@ describe("Marketing workflow artifacts", () => {
     );
   });
 
+  it("requires qualified decisions and registered affected profile fields", () => {
+    const artifact = definition("ms_1_alignment_1_1_balanced_scorecard_strategy_map");
+    const payload = payloadFor(artifact);
+    const unqualifiedDecision = {
+      ...payload,
+      decisions: payload.decisions.map((decision) => ({
+        ...decision,
+        evidenceClaimKeys: [],
+        assumptionKeys: [],
+      })),
+    };
+    const decisionResult = validateMarketingWorkflowArtifactPayload(unqualifiedDecision);
+    assert.equal(decisionResult.valid, false);
+    if (!decisionResult.valid) {
+      assert.ok(decisionResult.issues.some(({ code }) => code === "decision-unqualified"));
+    }
+
+    const unknownFieldPath = {
+      ...payload,
+      evidenceClaims: payload.evidenceClaims.map((claim) => ({
+        ...claim,
+        affectedFieldPaths: ["extension.records[0].fields.not_registered"],
+      })),
+    };
+    const pathResult = validateMarketingWorkflowArtifactPayload(unknownFieldPath);
+    assert.equal(pathResult.valid, false);
+    if (!pathResult.valid) {
+      assert.ok(pathResult.issues.some(({ code }) => code === "affected-field-path-invalid"));
+    }
+  });
+
   it("authenticates registry history and rejects fabricated family, parent, fields, and versions", () => {
     const artifact = definition("ms_1_alignment_1_1_balanced_scorecard_strategy_map");
     const snapshot = createMarketingArtifactRegistrySnapshot(artifact);
@@ -672,6 +705,23 @@ describe("Marketing workflow artifacts", () => {
     }
   });
 
+  it("strictly rejects bogus and excess child rollup inputs before computation", () => {
+    const bogus = buildMarketingStageDecision("gtm", "positioning_product_strategy", [
+      {
+        stepDefinitionKey: "go_to_market_stage_2_2_1_positioning_statement_worksheet",
+        artifact: {
+          artifactId: "not-an-artifact-id",
+          revision: { revisionId: "not-a-revision-id", version: 0 },
+        },
+        contentReadiness: "invented",
+        freshness: "fresh-ish",
+        review: "self-approved",
+        excess: true,
+      },
+    ]);
+    assert.equal(bogus.valid, false);
+  });
+
   it("rejects a present rollup target that claims missing content", () => {
     const parent = definition("gtm_positioning_product_strategy_canvas");
     const children = childrenForStage("gtm", "positioning_product_strategy", {
@@ -715,6 +765,161 @@ describe("Marketing workflow artifacts", () => {
     const result = validateMarketingWorkflowArtifactPayload(forged);
     assert.equal(result.valid, false);
     if (!result.valid) assert.ok(result.issues.some(({ code }) => code === "rollup-mismatch"));
+  });
+
+  it("reproduces a v1 parent from saved membership, rule, and renderer after active v2 changes", async () => {
+    const stage = getMarketingWorkflowStageDefinition("marketing-strategy", "alignment")!;
+    const children = childrenForStage("marketing-strategy", "alignment", {
+      contentReadiness: "ready",
+      freshness: "current",
+      review: "accepted",
+    });
+    const rollup = buildMarketingStageDecision("marketing-strategy", "alignment", children);
+    assert.equal(rollup.valid, true);
+    if (!rollup.valid) return;
+    const parent = definition(stage.parentArtifactDefinitionKey);
+    const payload = payloadFor(parent, { rollup: rollup.decision });
+    const saved = validateMarketingArtifactRegistrySnapshot(payload.registrySnapshot, {
+      mode: "historical-read",
+      activeCatalogVersion: 2,
+    });
+    assert.equal(saved.valid, true);
+    if (!saved.valid || saved.body.artifactDefinition.kind !== "parent") return;
+
+    const savedParent = saved.body.artifactDefinition;
+    const futureActiveV2 = {
+      catalogVersion: 2,
+      parent: {
+        ...savedParent,
+        version: 2,
+        expectedStepDefinitionKeys: [
+          ...savedParent.expectedStepDefinitionKeys.slice(1),
+          savedParent.expectedStepDefinitionKeys[0]!,
+        ],
+        requiredStepDefinitionKeys: savedParent.requiredStepDefinitionKeys.slice(1),
+        optionalStepDefinitionKeys: [
+          ...savedParent.optionalStepDefinitionKeys,
+          savedParent.requiredStepDefinitionKeys[0]!,
+        ],
+      },
+      rule: {
+        ...saved.body.stageDecisionRule,
+        version: 2,
+        review: "accepted-or-explicitly-waived",
+      },
+      renderer: {
+        ...saved.body.renderer,
+        version: 2,
+        renderer: { ...saved.body.renderer.renderer, version: 2 },
+        outputFormat: "marketing-artifact-view-v2",
+      },
+    } as const;
+    assert.notEqual(
+      JSON.stringify(futureActiveV2.parent.expectedStepDefinitionKeys),
+      JSON.stringify(savedParent.expectedStepDefinitionKeys),
+    );
+    assert.notEqual(futureActiveV2.rule.review, saved.body.stageDecisionRule.review);
+    assert.notEqual(futureActiveV2.renderer.outputFormat, saved.body.renderer.outputFormat);
+
+    vi.resetModules();
+    vi.doMock("./workflowCatalog.ts", async (importOriginal) => {
+      const original = await importOriginal<typeof import("./workflowCatalog.ts")>();
+      const activeSteps = new Map(
+        futureActiveV2.parent.expectedStepDefinitionKeys.map((key, index) => {
+          const current = original.getMarketingArtifactDefinition(key, 1);
+          if (current?.kind !== "step") throw new Error(`Missing v1 step fixture ${key}.`);
+          return [
+            key,
+            {
+              ...current,
+              version: 2,
+              order: index,
+              requirement: futureActiveV2.parent.requiredStepDefinitionKeys.includes(key)
+                ? ("required" as const)
+                : ("optional" as const),
+            },
+          ] as const;
+        }),
+      );
+      const activeStage = {
+        ...saved.body.stage,
+        version: 2,
+        stepDefinitionKeys: futureActiveV2.parent.expectedStepDefinitionKeys,
+      };
+      return {
+        ...original,
+        getMarketingArtifactDefinition: (key: string, version = 2) => {
+          if (version !== 2) return original.getMarketingArtifactDefinition(key, version);
+          if (key === futureActiveV2.parent.key) return structuredClone(futureActiveV2.parent);
+          return structuredClone(activeSteps.get(key));
+        },
+        getMarketingWorkflowStageDefinition: (workflowKey: string, stageKey: string, version = 2) =>
+          version === 2 && workflowKey === activeStage.workflowKey && stageKey === activeStage.key
+            ? structuredClone(activeStage)
+            : original.getMarketingWorkflowStageDefinition(
+                workflowKey as "marketing-strategy" | "gtm",
+                stageKey,
+                version,
+              ),
+        getMarketingStageDecisionRuleRegistration: (version = 2) =>
+          version === 2
+            ? structuredClone(futureActiveV2.rule)
+            : original.getMarketingStageDecisionRuleRegistration(version),
+        getMarketingArtifactRendererRegistration: (key: string, version = 2) =>
+          version === 2 && key === futureActiveV2.renderer.renderer.key
+            ? structuredClone(futureActiveV2.renderer)
+            : original.getMarketingArtifactRendererRegistration(key, version),
+      };
+    });
+
+    try {
+      const activeCatalog = await import("./workflowCatalog.ts");
+      const activeArtifacts = await import("./workflowArtifact.ts");
+      assert.deepStrictEqual(
+        activeCatalog.getMarketingWorkflowStageDefinition("marketing-strategy", "alignment")
+          ?.stepDefinitionKeys,
+        futureActiveV2.parent.expectedStepDefinitionKeys,
+      );
+      assert.equal(
+        activeCatalog.getMarketingStageDecisionRuleRegistration()?.version,
+        futureActiveV2.rule.version,
+      );
+      assert.equal(
+        activeCatalog.getMarketingArtifactRendererRegistration(futureActiveV2.renderer.renderer.key)
+          ?.outputFormat,
+        futureActiveV2.renderer.outputFormat,
+      );
+      assert.equal(
+        activeArtifacts.buildMarketingStageDecision("marketing-strategy", "alignment", children)
+          .valid,
+        false,
+      );
+
+      const historical = activeArtifacts.validateMarketingWorkflowArtifactPayload(payload, {
+        mode: "historical-read",
+        activeCatalogVersion: futureActiveV2.catalogVersion,
+      });
+      assert.equal(historical.valid, true);
+      if (!historical.valid) return;
+      assert.deepStrictEqual(
+        historical.payload.stepArtifactRollup?.entries.map(
+          ({ stepDefinitionKey }) => stepDefinitionKey,
+        ),
+        savedParent.expectedStepDefinitionKeys,
+      );
+      assert.equal(historical.payload.stepArtifactRollup?.rule.version, 1);
+      const projected = activeArtifacts.projectMarketingArtifactView(payload, {
+        activeCatalogVersion: futureActiveV2.catalogVersion,
+      });
+      assert.equal(projected.valid, true);
+      if (projected.valid) {
+        assert.equal(projected.view.renderer.version, 1);
+        assert.equal(projected.view.stageDecision?.rule.version, 1);
+      }
+    } finally {
+      vi.doUnmock("./workflowCatalog.ts");
+      vi.resetModules();
+    }
   });
 
   it("reproduces only the exact registered historical projection", () => {

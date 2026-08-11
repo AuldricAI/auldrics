@@ -7,7 +7,6 @@ import * as Schema from "effect/Schema";
 import {
   type MarketingCanonicalDefinitionReference,
   type MarketingCanonicalJson,
-  type MarketingCanonicalRevisionReference,
   MarketingCanonicalRevisionReference as MarketingCanonicalRevisionReferenceSchema,
   type MarketingCanonicalSchemaReference,
   type MarketingRegisteredRendererReference,
@@ -472,7 +471,7 @@ export const MarketingStageDecisionProjection = strict(
     rule: strict(
       Schema.Struct({
         key: Schema.Literal("marketing/stage-decision"),
-        version: Schema.Literal(1),
+        version: PositiveInt,
       }),
     ),
     workflowKey: Schema.Literals(["marketing-strategy", "gtm"]),
@@ -541,6 +540,8 @@ export type MarketingArtifactValidationIssueCode =
   | "record-fields-mismatch"
   | "typed-field-invalid"
   | "record-claim-unqualified"
+  | "decision-unqualified"
+  | "affected-field-path-invalid"
   | "source-lineage-mismatch"
   | "child-rollup-forbidden"
   | "parent-rollup-required"
@@ -712,6 +713,53 @@ const validateExtension = (
     }
   });
   return recordKeys;
+};
+
+const validateAffectedFieldPaths = (
+  payload: MarketingWorkflowArtifactPayload,
+  definition: MarketingArtifactDefinition,
+  issues: MarketingArtifactValidationIssue[],
+): void => {
+  const registeredFields = new Set(definition.fields.map(({ key }) => key));
+  const validatePaths = (paths: ReadonlyArray<string>, path: string): void => {
+    paths.forEach((fieldPath, index) => {
+      const match = /^extension\.records\[(\d+)\]\.fields\.([a-z0-9_]+)$/u.exec(fieldPath);
+      const recordIndex = match === null ? Number.NaN : Number(match[1]);
+      const fieldKey = match?.[2];
+      if (
+        !Number.isSafeInteger(recordIndex) ||
+        recordIndex < 0 ||
+        recordIndex >= payload.extension.records.length ||
+        fieldKey === undefined ||
+        !registeredFields.has(fieldKey)
+      ) {
+        issues.push(
+          issue(
+            "affected-field-path-invalid",
+            `${path}[${index}]`,
+            `Affected field path ${fieldPath} does not resolve to a registered profile field.`,
+          ),
+        );
+      }
+    });
+  };
+  payload.evidenceClaims.forEach((claim, index) =>
+    validatePaths(claim.affectedFieldPaths, `evidenceClaims[${index}].affectedFieldPaths`),
+  );
+  payload.assumptions.forEach((assumption, index) =>
+    validatePaths(assumption.affectedFieldPaths, `assumptions[${index}].affectedFieldPaths`),
+  );
+  payload.missingInputs.forEach((missing, index) =>
+    validatePaths(missing.affectedFieldPaths, `missingInputs[${index}].affectedFieldPaths`),
+  );
+  payload.decisionRules.forEach((rule, ruleIndex) =>
+    rule.conditions.forEach((condition, conditionIndex) =>
+      validatePaths(
+        [condition.fieldPath],
+        `decisionRules[${ruleIndex}].conditions[${conditionIndex}].fieldPath`,
+      ),
+    ),
+  );
 };
 
 const validateFamilyReferences = (
@@ -922,22 +970,27 @@ const validateFamilyReferences = (
   });
 };
 
-export interface MarketingChildRollupInput {
-  readonly stepDefinitionKey: string;
-  readonly artifact?: {
-    readonly artifactId: MarketingArtifactId;
-    readonly revision: MarketingCanonicalRevisionReference;
-  };
-  readonly contentReadiness: Exclude<MarketingArtifactContentReadinessState, "missing">;
-  readonly freshness: MarketingArtifactFreshnessState;
-  readonly review: MarketingArtifactReviewState;
-}
+export const MarketingChildRollupInput = strict(
+  Schema.Struct({
+    stepDefinitionKey: CatalogKey,
+    artifact: RollupTarget,
+    contentReadiness: Schema.Literals(["invalid", "blocked", "needs-sources", "partial", "ready"]),
+    freshness: MarketingArtifactFreshnessState,
+    review: MarketingArtifactReviewState,
+  }),
+);
+export type MarketingChildRollupInput = typeof MarketingChildRollupInput.Type;
+
+const decodeMarketingChildRollupInputs = Schema.decodeUnknownOption(
+  Schema.Array(MarketingChildRollupInput).check(Schema.isMaxLength(100)),
+  { onExcessProperty: "error" },
+);
 
 export type BuildMarketingStageDecisionResult =
   | { readonly valid: true; readonly decision: MarketingStageDecisionProjection }
   | { readonly valid: false; readonly issues: ReadonlyArray<string> };
 
-const stageDecisionStatus = (
+const stageDecisionStatusV1 = (
   entries: ReadonlyArray<MarketingStepArtifactRollupEntry>,
 ): MarketingStageDecisionState => {
   const required = entries.filter(({ requirement }) => requirement === "required");
@@ -973,14 +1026,47 @@ const stageDecisionStatus = (
   return "decision-ready";
 };
 
-export const buildMarketingStageDecision = (
-  workflowKey: MarketingWorkflowKey,
-  stageKey: string,
-  children: ReadonlyArray<MarketingChildRollupInput>,
+type MarketingStageDecisionEvaluator = (
+  entries: ReadonlyArray<MarketingStepArtifactRollupEntry>,
+) => MarketingStageDecisionState;
+
+const stageDecisionEvaluators: Readonly<Record<string, MarketingStageDecisionEvaluator>> =
+  Object.freeze({ "marketing/stage-decision@1": stageDecisionStatusV1 });
+
+interface MarketingStageDecisionContext {
+  readonly workflowKey: MarketingWorkflowKey;
+  readonly stageKey: string;
+  readonly parentArtifactDefinitionKey: string;
+  readonly memberships: ReadonlyArray<{
+    readonly stepDefinitionKey: string;
+    readonly requirement: MarketingStepRequirement;
+  }>;
+  readonly rule: MarketingStageDecisionRuleRegistration;
+}
+
+const buildMarketingStageDecisionForContext = (
+  context: MarketingStageDecisionContext,
+  input: unknown,
 ): BuildMarketingStageDecisionResult => {
-  const stage = getMarketingWorkflowStageDefinition(workflowKey, stageKey);
-  if (stage === undefined) {
-    return { valid: false, issues: [`Unregistered Marketing stage ${workflowKey}/${stageKey}.`] };
+  const decoded = decodeMarketingChildRollupInputs(input);
+  if (Option.isNone(decoded)) {
+    return { valid: false, issues: ["Child rollup input is not a strict registered shape."] };
+  }
+  const children = decoded.value;
+  const evaluator = stageDecisionEvaluators[`${context.rule.key}@${context.rule.version}`];
+  if (evaluator === undefined) {
+    return {
+      valid: false,
+      issues: [
+        `Unregistered Marketing stage-decision rule ${context.rule.key}@${context.rule.version}.`,
+      ],
+    };
+  }
+  const membershipByKey = new Map(
+    context.memberships.map((membership) => [membership.stepDefinitionKey, membership]),
+  );
+  if (membershipByKey.size !== context.memberships.length) {
+    return { valid: false, issues: ["Stage decision context contains duplicate memberships."] };
   }
   const byKey = new Map<string, MarketingChildRollupInput>();
   const targetKeys = new Set<string>();
@@ -989,28 +1075,22 @@ export const buildMarketingStageDecision = (
     if (byKey.has(child.stepDefinitionKey)) {
       issues.push(`Duplicate child input ${child.stepDefinitionKey}.`);
     }
-    if (!stage.stepDefinitionKeys.includes(child.stepDefinitionKey)) {
+    if (!membershipByKey.has(child.stepDefinitionKey)) {
       issues.push(`Child does not belong to stage ${child.stepDefinitionKey}.`);
     }
-    if (child.artifact !== undefined) {
-      const target = `${child.artifact.artifactId}/${child.artifact.revision.revisionId}@${child.artifact.revision.version}`;
-      if (targetKeys.has(target)) issues.push(`Duplicate child revision target ${target}.`);
-      targetKeys.add(target);
-    }
+    const target = `${child.artifact.artifactId}/${child.artifact.revision.revisionId}@${child.artifact.revision.version}`;
+    if (targetKeys.has(target)) issues.push(`Duplicate child revision target ${target}.`);
+    targetKeys.add(target);
     byKey.set(child.stepDefinitionKey, child);
   }
   if (issues.length > 0) return { valid: false, issues: issues.toSorted(compareText) };
-  const entries = stage.stepDefinitionKeys.map(
-    (stepDefinitionKey): MarketingStepArtifactRollupEntry => {
-      const definition = getMarketingArtifactDefinition(stepDefinitionKey);
-      if (definition?.kind !== "step") {
-        throw new Error(`Catalog integrity failure for ${stepDefinitionKey}.`);
-      }
+  const entries = context.memberships.map(
+    ({ stepDefinitionKey, requirement }): MarketingStepArtifactRollupEntry => {
       const child = byKey.get(stepDefinitionKey);
-      if (child?.artifact === undefined) {
+      if (child === undefined) {
         return {
           stepDefinitionKey,
-          requirement: definition.requirement,
+          requirement,
           contentReadiness: "missing",
           freshness: "unknown",
           review: "unreviewed",
@@ -1018,7 +1098,7 @@ export const buildMarketingStageDecision = (
       }
       return {
         stepDefinitionKey,
-        requirement: definition.requirement,
+        requirement,
         artifact: child.artifact,
         contentReadiness: child.contentReadiness,
         freshness: child.freshness,
@@ -1033,11 +1113,11 @@ export const buildMarketingStageDecision = (
     decision: {
       kind: "marketing-stage-decision",
       projectionVersion: 1,
-      rule: { key: "marketing/stage-decision", version: 1 },
-      workflowKey,
-      stageKey,
-      parentArtifactDefinitionKey: stage.parentArtifactDefinitionKey,
-      status: stageDecisionStatus(entries),
+      rule: { key: context.rule.key, version: context.rule.version },
+      workflowKey: context.workflowKey,
+      stageKey: context.stageKey,
+      parentArtifactDefinitionKey: context.parentArtifactDefinitionKey,
+      status: evaluator(entries),
       complete: presentRequired.length === required.length,
       requiredChildCount: required.length,
       presentRequiredChildCount: presentRequired.length,
@@ -1047,11 +1127,62 @@ export const buildMarketingStageDecision = (
   };
 };
 
+const membershipsForParent = (
+  parent: MarketingParentArtifactDefinition,
+): MarketingStageDecisionContext["memberships"] | undefined => {
+  const required = new Set(parent.requiredStepDefinitionKeys);
+  const optional = new Set(parent.optionalStepDefinitionKeys);
+  if (
+    required.size !== parent.requiredStepDefinitionKeys.length ||
+    optional.size !== parent.optionalStepDefinitionKeys.length ||
+    [...required].some((key) => optional.has(key)) ||
+    parent.expectedStepDefinitionKeys.some((key) => !required.has(key) && !optional.has(key)) ||
+    parent.expectedStepDefinitionKeys.length !== required.size + optional.size
+  ) {
+    return undefined;
+  }
+  return parent.expectedStepDefinitionKeys.map((stepDefinitionKey) => ({
+    stepDefinitionKey,
+    requirement: required.has(stepDefinitionKey) ? ("required" as const) : ("optional" as const),
+  }));
+};
+
+export const buildMarketingStageDecision = (
+  workflowKey: MarketingWorkflowKey,
+  stageKey: string,
+  children: unknown,
+): BuildMarketingStageDecisionResult => {
+  const stage = getMarketingWorkflowStageDefinition(workflowKey, stageKey);
+  if (stage === undefined) {
+    return { valid: false, issues: [`Unregistered Marketing stage ${workflowKey}/${stageKey}.`] };
+  }
+  const parent = getMarketingArtifactDefinition(stage.parentArtifactDefinitionKey, stage.version);
+  const rule = getMarketingStageDecisionRuleRegistration(stage.version);
+  const memberships = parent?.kind === "parent" ? membershipsForParent(parent) : undefined;
+  if (parent?.kind !== "parent" || rule === undefined || memberships === undefined) {
+    return {
+      valid: false,
+      issues: [`Incomplete Marketing stage registry ${workflowKey}/${stageKey}.`],
+    };
+  }
+  return buildMarketingStageDecisionForContext(
+    {
+      workflowKey,
+      stageKey,
+      parentArtifactDefinitionKey: parent.key,
+      memberships,
+      rule,
+    },
+    children,
+  );
+};
+
 const validateRollup = (
   payload: MarketingWorkflowArtifactPayload,
-  definition: MarketingArtifactDefinition,
+  registryBody: MarketingArtifactRegistrySnapshotBody,
   issues: MarketingArtifactValidationIssue[],
 ): void => {
+  const definition = registryBody.artifactDefinition;
   if (definition.kind === "step") {
     if (payload.stepArtifactRollup !== undefined) {
       issues.push(
@@ -1091,7 +1222,27 @@ const validateRollup = (
           },
         ],
   );
-  const expected = buildMarketingStageDecision(definition.workflowKey, definition.stageKey, inputs);
+  const memberships = membershipsForParent(definition);
+  if (memberships === undefined) {
+    issues.push(
+      issue(
+        "rollup-mismatch",
+        "registrySnapshot.body.artifactDefinition",
+        "The saved parent membership is not an exact required/optional partition.",
+      ),
+    );
+    return;
+  }
+  const expected = buildMarketingStageDecisionForContext(
+    {
+      workflowKey: registryBody.workflow.key,
+      stageKey: registryBody.stage.key,
+      parentArtifactDefinitionKey: definition.key,
+      memberships,
+      rule: registryBody.stageDecisionRule,
+    },
+    inputs,
+  );
   if (!expected.valid || !equivalentJson(rollup, expected.decision)) {
     issues.push(
       issue(
@@ -1163,6 +1314,15 @@ const validateEnvelopeReferences = (
     );
   });
   payload.decisions.forEach((decision, index) => {
+    if (decision.evidenceClaimKeys.length === 0 && decision.assumptionKeys.length === 0) {
+      issues.push(
+        issue(
+          "decision-unqualified",
+          `decisions[${index}]`,
+          "Every decision must cite evidence or an explicit assumption.",
+        ),
+      );
+    }
     requireReferences(
       decision.evidenceClaimKeys,
       evidenceKeys,
@@ -1369,6 +1529,7 @@ export const validateMarketingWorkflowArtifactPayload = (
     references.assumptionKeys,
     issues,
   );
+  validateAffectedFieldPaths(payload, definition, issues);
   validateFamilyReferences(
     payload,
     recordKeys,
@@ -1401,7 +1562,7 @@ export const validateMarketingWorkflowArtifactPayload = (
       );
     }
   }
-  validateRollup(payload, definition, issues);
+  validateRollup(payload, registryBody, issues);
   if (issues.length > 0) {
     return {
       valid: false,
