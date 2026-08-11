@@ -72,7 +72,6 @@ export interface AuthenticatedSession {
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   readonly proofKeyThumbprint?: string;
   readonly expiresAt?: DateTime.DateTime;
-  readonly verifiedActor?: EnvironmentVerifiedActor;
 }
 
 const serverAuthInternalErrorContext = {
@@ -508,10 +507,9 @@ export class EnvironmentAuth extends Context.Service<
       baseUrl: string,
     ) => Effect.Effect<string, ServerAuthInternalError>;
     /** Native cloud lifecycle hooks; these never grant a client-visible actor claim. */
-    readonly establishVerifiedActorCloudLink: (
-      identity: ConnectCloudUserIdentity,
-    ) => Effect.Effect<void, ServerAuthInternalError>;
+    readonly establishVerifiedActorCloudLink: Effect.Effect<void, ServerAuthInternalError>;
     readonly invalidateVerifiedActorCloudLink: Effect.Effect<void, ServerAuthInternalError>;
+    readonly hasHealthyVerifiedActorCloudLink: Effect.Effect<boolean>;
     readonly createVerifiedActorPairingLink: (input: {
       readonly identity: ConnectCloudUserIdentity;
       readonly proofKeyThumbprint: string;
@@ -619,7 +617,6 @@ export const make = Effect.gen(function* () {
         scopes: session.scopes,
         ...(session.proofKeyThumbprint ? { proofKeyThumbprint: session.proofKeyThumbprint } : {}),
         ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
-        ...(session.verifiedActor ? { verifiedActor: session.verifiedActor } : {}),
       })),
       mapSessionVerificationErrors,
     );
@@ -961,11 +958,13 @@ export const make = Effect.gen(function* () {
   const mapActorProvenanceError = (cause: unknown) => new ServerAuthActorProvenanceError({ cause });
 
   const establishVerifiedActorCloudLink: EnvironmentAuth["Service"]["establishVerifiedActorCloudLink"] =
-    (identity) =>
-      actorProvenance.establishLink(identity).pipe(Effect.mapError(mapActorProvenanceError));
+    actorProvenance.establishLink.pipe(Effect.mapError(mapActorProvenanceError));
 
   const invalidateVerifiedActorCloudLink: EnvironmentAuth["Service"]["invalidateVerifiedActorCloudLink"] =
     actorProvenance.invalidateLink.pipe(Effect.mapError(mapActorProvenanceError));
+
+  const hasHealthyVerifiedActorCloudLink: EnvironmentAuth["Service"]["hasHealthyVerifiedActorCloudLink"] =
+    actorProvenance.hasHealthyActiveLink;
 
   const createVerifiedActorPairingLink: EnvironmentAuth["Service"]["createVerifiedActorPairingLink"] =
     Effect.fn("EnvironmentAuth.createVerifiedActorPairingLink")((input) =>
@@ -979,7 +978,24 @@ export const make = Effect.gen(function* () {
             proofKeyThumbprint: input.proofKeyThumbprint,
           }),
         )
-        .pipe(Effect.mapError(mapActorProvenanceError)),
+        .pipe(
+          Effect.catchIf(AuldricConnectActorProvenance.isActorProvenanceError, (cause) =>
+            Effect.logWarning(
+              "Marketing actor carrier creation failed; issuing an actorless native Connect pairing link.",
+              { cause },
+            ).pipe(
+              Effect.andThen(
+                createPairingLink({
+                  scopes: AuthStandardClientScopes,
+                  subject: LEGACY_CONNECT_SESSION_SUBJECT,
+                  ttl: input.ttl,
+                  label: input.label,
+                  proofKeyThumbprint: input.proofKeyThumbprint,
+                }),
+              ),
+            ),
+          ),
+        ),
     );
 
   const resolveVerifiedActor: EnvironmentAuth["Service"]["resolveVerifiedActor"] = (sessionId) =>
@@ -1018,7 +1034,6 @@ export const make = Effect.gen(function* () {
               method: session.method,
               scopes: session.scopes,
               ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
-              ...(session.verifiedActor ? { verifiedActor: session.verifiedActor } : {}),
             })),
             mapSessionVerificationErrors,
           );
@@ -1052,6 +1067,7 @@ export const make = Effect.gen(function* () {
     issueStartupPairingUrl,
     establishVerifiedActorCloudLink,
     invalidateVerifiedActorCloudLink,
+    hasHealthyVerifiedActorCloudLink,
     createVerifiedActorPairingLink,
     resolveVerifiedActor,
   });

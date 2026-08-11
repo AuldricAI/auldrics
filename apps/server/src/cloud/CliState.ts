@@ -2,7 +2,9 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { CONNECT_ACTOR_SUBJECT_SIGNING_SECRET_NAME } from "../auth/utils.ts";
 import {
+  AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET,
   CLOUD_ENDPOINT_RUNTIME_CONFIG,
   CLOUD_LINKED_USER_ID,
   CLOUD_MINT_PUBLIC_KEY,
@@ -58,6 +60,8 @@ export const setCliDesiredCloudLink = Effect.fn("cloud.cli_state.set_desired")(f
 
 export const clearPersistedCloudLink = Effect.gen(function* () {
   const secrets = yield* ServerSecretStore.ServerSecretStore;
+  yield* secrets.remove(CONNECT_ACTOR_SUBJECT_SIGNING_SECRET_NAME);
+  yield* secrets.remove(AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET);
   yield* Effect.all(
     [
       secrets.remove(CLOUD_CLI_DESIRED_LINK_SECRET),

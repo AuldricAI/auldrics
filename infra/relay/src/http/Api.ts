@@ -351,6 +351,14 @@ function readHttpAuthorizationCredential(credential: Redacted.Redacted<string>):
   return Redacted.value(credential).trimStart();
 }
 
+export function relayTrustMetadata(settings: RelayConfiguration.RelayConfiguration["Service"]) {
+  return {
+    schemaVersion: 1 as const,
+    relayIssuer: normalizeRelayIssuer(settings.relayIssuer),
+    cloudMintPublicKey: settings.cloudMintPublicKey,
+  };
+}
+
 export const metadataApi = HttpApiBuilder.group(
   RelayApi,
   "metadata",
@@ -381,6 +389,9 @@ export const metadataApi = HttpApiBuilder.group(
           dpop_bound_access_tokens_required: true,
           dpop_signing_alg_values_supported: ["ES256"],
         }),
+      )
+      .handle("trust", () =>
+        appendRelayCredentialResponseHeaders.pipe(Effect.as(relayTrustMetadata(settings))),
       );
   }),
 );

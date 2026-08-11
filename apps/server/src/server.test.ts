@@ -1,7 +1,11 @@
+// @effect-diagnostics nodeBuiltinImport:off - adversarial actor-sidecar fixtures require exact local SQLite filesystem mutation.
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeSocket from "@effect/platform-node/NodeSocket";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
 
 import {
@@ -44,6 +48,7 @@ import { assert, it } from "@effect/vitest";
 import { assertFailure, assertInclude, assertTrue } from "@effect/vitest/utils";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -140,8 +145,12 @@ import * as ReviewService from "./review/ReviewService.ts";
 import * as SourceControlRepositoryService from "./sourceControl/SourceControlRepositoryService.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+import * as SessionStore from "./auth/SessionStore.ts";
+import { CONNECT_ACTOR_SUBJECT_SIGNING_SECRET_NAME } from "./auth/utils.ts";
 import * as CloudManagedEndpointRuntime from "./cloud/ManagedEndpointRuntime.ts";
 import * as CloudCliTokenManager from "./cloud/CliTokenManager.ts";
+import * as AuldricRelayTrustAnchor from "./cloud/AuldricRelayTrustAnchor.ts";
+import { AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET } from "./cloud/config.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
@@ -196,6 +205,42 @@ const testEnvironmentDescriptor = {
   capabilities: {
     repositoryIdentity: true,
   },
+};
+const testCloudMintKeyPair = NodeCrypto.generateKeyPairSync("ed25519", {
+  privateKeyEncoding: { format: "pem", type: "pkcs8" },
+  publicKeyEncoding: { format: "pem", type: "spki" },
+});
+const makeTestRelayTrustAnchor = (input?: {
+  readonly configuredRelayUrl?: string;
+  readonly relayIssuer?: string;
+}) => {
+  const configuredRelayUrl = input?.configuredRelayUrl ?? "https://relay.example.test";
+  const relayIssuer = input?.relayIssuer ?? configuredRelayUrl;
+  const httpClient = HttpClient.make((request) => {
+    assert.equal(
+      request.url,
+      `${configuredRelayUrl}${AuldricRelayTrustAnchor.RELAY_TRUST_METADATA_PATH}`,
+    );
+    assert.equal(request.method, "GET");
+    assert.equal(request.headers.authorization, undefined);
+    return Effect.succeed(
+      HttpClientResponse.fromWeb(
+        request,
+        Response.json({
+          schemaVersion: 1,
+          relayIssuer,
+          cloudMintPublicKey: testCloudMintKeyPair.publicKey,
+        }),
+      ),
+    );
+  });
+  return AuldricRelayTrustAnchor.AuldricRelayTrustAnchor.of({
+    resolve: (payload) =>
+      AuldricRelayTrustAnchor.resolveAuldricRelayTrustAnchorWith(
+        { httpClient, configuredRelayUrl },
+        payload,
+      ),
+  });
 };
 const makeDefaultOrchestrationReadModel = () => {
   const now = "2026-01-01T00:00:00.000Z";
@@ -415,6 +460,7 @@ const buildAppUnderTest = (options?: {
     >;
     relayClient?: Partial<RelayClient.RelayClient["Service"]>;
     cloudCliTokenManager?: Partial<CloudCliTokenManager.CloudCliTokenManager["Service"]>;
+    relayTrustAnchor?: Partial<AuldricRelayTrustAnchor.AuldricRelayTrustAnchor["Service"]>;
     nativeTelemetryClient?: Partial<NativeTelemetryClient.NativeTelemetryClient["Service"]>;
     desktopTelemetryReceiver?: Partial<
       DesktopTelemetryReceiver.DesktopTelemetryReceiver["Service"]
@@ -946,6 +992,16 @@ const buildAppUnderTest = (options?: {
           ...options?.layers?.cloudCliTokenManager,
         }),
       ),
+      Layer.provide(
+        options?.layers?.relayTrustAnchor
+          ? Layer.mock(AuldricRelayTrustAnchor.AuldricRelayTrustAnchor)({
+              ...options.layers.relayTrustAnchor,
+            })
+          : Layer.succeed(
+              AuldricRelayTrustAnchor.AuldricRelayTrustAnchor,
+              makeTestRelayTrustAnchor(),
+            ),
+      ),
       Layer.provideMerge(makeAuthTestLayer()),
       Layer.provideMerge(ServerSecretStore.layer),
       Layer.provide(workspaceAndProjectServicesLayer),
@@ -953,8 +1009,8 @@ const buildAppUnderTest = (options?: {
       Layer.provide(layerConfig),
     );
 
-    yield* Layer.build(appLayer);
-    return config;
+    const services = yield* Layer.build(appLayer);
+    return { config, services };
   });
 
 const parseSessionCookieFromWsUrl = (
@@ -2295,14 +2351,157 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  it.effect("keeps untrusted caller-installed relay config native-only", () =>
+    Effect.gen(function* () {
+      const { services } = yield* buildAppUnderTest();
+      const secrets = Context.get(services, ServerSecretStore.ServerSecretStore);
+      const sessions = Context.get(services, SessionStore.SessionStore);
+
+      const attackerKeyPair = NodeCrypto.generateKeyPairSync("ed25519", {
+        privateKeyEncoding: { format: "pem", type: "pkcs8" },
+        publicKeyEncoding: { format: "pem", type: "spki" },
+      });
+      const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+      const relayConfigUrl = yield* getHttpServerUrl("/api/connect/relay-config");
+      const relayConfigResponse = yield* fetchEffect(relayConfigUrl, {
+        method: "POST",
+        headers: {
+          cookie: ownerCookie,
+          "content-type": "application/json",
+        },
+        body: jsonRequestBody({
+          relayUrl: "https://relay.example.test",
+          relayIssuer: "https://relay.example.test",
+          cloudUserId: "attacker-selected-user",
+          environmentCredential: "attacker-selected-credential",
+          cloudMintPublicKey: attackerKeyPair.publicKey,
+          endpointRuntime: null,
+        }),
+      });
+      const linkStateResponse = yield* fetchEffect(
+        yield* getHttpServerUrl("/api/connect/link-state"),
+        { headers: { cookie: ownerCookie } },
+      );
+      const linkStateBody = yield* responseJsonEffect<{ readonly linked?: boolean }>(
+        linkStateResponse,
+      );
+
+      assert.equal(relayConfigResponse.status, 200);
+      assert.equal(linkStateResponse.status, 200);
+      assert.equal(linkStateBody.linked, true);
+      assert.isTrue(Option.isNone(yield* secrets.get(AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET)));
+
+      const now = yield* DateTime.now;
+      const tokenUrl = yield* getHttpServerUrl("/oauth/token");
+      const dpop = makeDpopProof({
+        method: "POST",
+        url: tokenUrl,
+        iat: Math.floor(now.epochMilliseconds / 1_000),
+        jti: "untrusted-native-only-token-proof",
+      });
+      const mintResponse = yield* fetchEffect(
+        yield* getHttpServerUrl("/api/t3-connect/mint-credential"),
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: jsonRequestBody(
+            makeCloudMintCredentialRequest({
+              privateKey: attackerKeyPair.privateKey,
+              environmentId: testEnvironmentDescriptor.environmentId,
+              clientProofKeyThumbprint: dpop.thumbprint,
+              subject: "attacker-selected-user",
+              nonce: "untrusted-native-only-nonce",
+              issuedAt: DateTime.formatIso(now),
+              expiresAt: DateTime.formatIso(DateTime.add(now, { minutes: 5 })),
+            }),
+          ),
+        },
+      );
+      const minted = yield* responseJsonEffect<{ readonly credential?: string }>(mintResponse);
+      assert.equal(mintResponse.status, 200);
+      assert.isString(minted.credential);
+      const exchange = yield* exchangeAccessToken(minted.credential!, {
+        headers: { dpop: dpop.proof },
+        scope: "orchestration:read orchestration:operate terminal:operate review:write relay:read",
+      });
+      assert.equal(exchange.response.status, 200);
+      assert.isString(exchange.body.access_token);
+      const session = yield* sessions.verify(exchange.body.access_token!);
+      assert.equal(session.subject, "cloud-connect");
+      assert.isTrue(Option.isNone(yield* sessions.resolveVerifiedActor(session.sessionId)));
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect(
+    "keeps relay config and unlink native when the Marketing root is not a directory",
+    () => {
+      const previous = process.env.AULDRIC_MARKETING_STATE_ROOT;
+      return Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const tempRoot = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-marketing-unavailable-root-test-",
+        });
+        const blockedRoot = `${tempRoot}/marketing-root-is-a-file`;
+        yield* fileSystem.writeFile(blockedRoot, new TextEncoder().encode("not a directory"));
+        process.env.AULDRIC_MARKETING_STATE_ROOT = blockedRoot;
+        const { services } = yield* buildAppUnderTest();
+        const secrets = Context.get(services, ServerSecretStore.ServerSecretStore);
+        const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+        const relayConfigUrl = yield* getHttpServerUrl("/api/connect/relay-config");
+        const relayConfigResponse = yield* fetchEffect(relayConfigUrl, {
+          method: "POST",
+          headers: {
+            cookie: ownerCookie,
+            "content-type": "application/json",
+          },
+          body: jsonRequestBody({
+            relayUrl: "https://relay.example.test",
+            cloudUserId: "user_123",
+            environmentCredential: "native-connect-credential",
+            cloudMintPublicKey: testCloudMintKeyPair.publicKey,
+            endpointRuntime: null,
+          }),
+        });
+        const linkedResponse = yield* fetchEffect(
+          yield* getHttpServerUrl("/api/connect/link-state"),
+          { headers: { cookie: ownerCookie } },
+        );
+        const linked = yield* responseJsonEffect<{ readonly linked?: boolean }>(linkedResponse);
+
+        assert.equal(relayConfigResponse.status, 200);
+        assert.equal(linked.linked, true);
+        assert.isTrue(
+          Option.isNone(yield* secrets.get(AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET)),
+        );
+
+        const unlinkResponse = yield* fetchEffect(yield* getHttpServerUrl("/api/connect/unlink"), {
+          method: "POST",
+          headers: { cookie: ownerCookie },
+        });
+        const unlinkedResponse = yield* fetchEffect(
+          yield* getHttpServerUrl("/api/connect/link-state"),
+          { headers: { cookie: ownerCookie } },
+        );
+        const unlinked = yield* responseJsonEffect<{ readonly linked?: boolean }>(unlinkedResponse);
+        assert.equal(unlinkResponse.status, 200);
+        assert.equal(unlinked.linked, false);
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (previous === undefined) delete process.env.AULDRIC_MARKETING_STATE_ROOT;
+            else process.env.AULDRIC_MARKETING_STATE_ROOT = previous;
+          }),
+        ),
+        Effect.provide(NodeHttpServer.layerTest),
+      );
+    },
+  );
+
   it.effect("rejects relay config with insecure relay metadata or empty credentials", () =>
     Effect.gen(function* () {
       yield* buildAppUnderTest();
 
-      const cloudKeyPair = NodeCrypto.generateKeyPairSync("ed25519", {
-        privateKeyEncoding: { format: "pem", type: "pkcs8" },
-        publicKeyEncoding: { format: "pem", type: "spki" },
-      });
+      const cloudKeyPair = testCloudMintKeyPair;
       const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
       const relayConfigUrl = yield* getHttpServerUrl("/api/connect/relay-config");
       const postRelayConfig = (body: {
@@ -2376,10 +2575,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       yield* buildAppUnderTest();
 
-      const cloudKeyPair = NodeCrypto.generateKeyPairSync("ed25519", {
-        privateKeyEncoding: { format: "pem", type: "pkcs8" },
-        publicKeyEncoding: { format: "pem", type: "spki" },
-      });
+      const cloudKeyPair = testCloudMintKeyPair;
       const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
       const relayConfigUrl = yield* getHttpServerUrl("/api/connect/relay-config");
       const postRelayConfig = (cloudUserId: string, environmentCredential: string) =>
@@ -2417,12 +2613,16 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
   it.effect("reports local cloud link state from persisted relay config", () =>
     Effect.gen(function* () {
-      yield* buildAppUnderTest();
-
-      const cloudKeyPair = NodeCrypto.generateKeyPairSync("ed25519", {
-        privateKeyEncoding: { format: "pem", type: "pkcs8" },
-        publicKeyEncoding: { format: "pem", type: "spki" },
+      yield* buildAppUnderTest({
+        layers: {
+          relayTrustAnchor: makeTestRelayTrustAnchor({
+            configuredRelayUrl: "https://transport.example.test",
+            relayIssuer: "https://relay.example.test",
+          }),
+        },
       });
+
+      const cloudKeyPair = testCloudMintKeyPair;
       const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
       const linkStateUrl = yield* getHttpServerUrl("/api/connect/link-state");
       const relayConfigUrl = yield* getHttpServerUrl("/api/connect/relay-config");
@@ -2477,6 +2677,296 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  it.effect("preserves Marketing authority on identical relay config reconciliation", () =>
+    Effect.gen(function* () {
+      const { services } = yield* buildAppUnderTest({
+        layers: {
+          relayTrustAnchor: makeTestRelayTrustAnchor({
+            configuredRelayUrl: "https://transport.example.test",
+            relayIssuer: "https://relay.example.test",
+          }),
+        },
+      });
+      const secrets = Context.get(services, ServerSecretStore.ServerSecretStore);
+      const environmentAuth = Context.get(services, EnvironmentAuth.EnvironmentAuth);
+      const sessions = Context.get(services, SessionStore.SessionStore);
+      const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+      const relayConfigUrl = yield* getHttpServerUrl("/api/connect/relay-config");
+      const payload = {
+        relayUrl: "https://transport.example.test",
+        relayIssuer: "https://relay.example.test",
+        cloudUserId: "user_123",
+        environmentCredential: "t3env_test_credential",
+        cloudMintPublicKey: testCloudMintKeyPair.publicKey,
+        endpointRuntime: null,
+      };
+      const postConfig = (overrides?: Partial<typeof payload>) =>
+        fetchEffect(relayConfigUrl, {
+          method: "POST",
+          headers: {
+            cookie: ownerCookie,
+            "content-type": "application/json",
+          },
+          body: jsonRequestBody({ ...payload, ...overrides }),
+        });
+
+      assert.equal((yield* postConfig()).status, 200);
+      const pairing = yield* environmentAuth.createVerifiedActorPairingLink({
+        identity: { issuer: "https://relay.example.test", subject: "user_123" },
+        proofKeyThumbprint: "exact-replay-proof",
+        ttl: Duration.minutes(5),
+        label: "Exact replay client",
+      });
+      const exchanged = yield* environmentAuth.exchangeBootstrapCredentialForAccessToken(
+        pairing.credential,
+        undefined,
+        {
+          deviceType: "desktop",
+          os: "macOS",
+          browser: "Chrome",
+          ipAddress: "127.0.0.1",
+        },
+        { proofKeyThumbprint: "exact-replay-proof" },
+      );
+      const session = yield* sessions.verify(exchanged.access_token);
+      const signerBefore = Option.getOrThrow(
+        yield* secrets.get(CONNECT_ACTOR_SUBJECT_SIGNING_SECRET_NAME),
+      );
+      const epochBefore = Option.getOrThrow(
+        yield* secrets.get(AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET),
+      );
+
+      assert.equal((yield* postConfig()).status, 200);
+
+      assert.deepEqual(
+        yield* secrets.get(CONNECT_ACTOR_SUBJECT_SIGNING_SECRET_NAME),
+        Option.some(signerBefore),
+      );
+      assert.deepEqual(
+        yield* secrets.get(AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET),
+        Option.some(epochBefore),
+      );
+      assert.equal(
+        Option.getOrUndefined(yield* environmentAuth.resolveVerifiedActor(session.sessionId))
+          ?.subject,
+        "user_123",
+      );
+
+      assert.equal(
+        (yield* postConfig({ environmentCredential: "rotated-environment-credential" })).status,
+        200,
+      );
+      assert.notDeepEqual(
+        Option.getOrThrow(yield* secrets.get(CONNECT_ACTOR_SUBJECT_SIGNING_SECRET_NAME)),
+        signerBefore,
+      );
+      assert.notDeepEqual(
+        Option.getOrThrow(yield* secrets.get(AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET)),
+        epochBefore,
+      );
+      assert.isTrue(Option.isNone(yield* environmentAuth.resolveVerifiedActor(session.sessionId)));
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect("repairs a corrupt Marketing signer on identical relay config reconciliation", () =>
+    Effect.gen(function* () {
+      const { services } = yield* buildAppUnderTest();
+      const secrets = Context.get(services, ServerSecretStore.ServerSecretStore);
+      const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+      const relayConfigUrl = yield* getHttpServerUrl("/api/connect/relay-config");
+      const payload = {
+        relayUrl: "https://relay.example.test",
+        cloudUserId: "user_123",
+        environmentCredential: "t3env_test_credential",
+        cloudMintPublicKey: testCloudMintKeyPair.publicKey,
+        endpointRuntime: null,
+      };
+      const postConfig = () =>
+        fetchEffect(relayConfigUrl, {
+          method: "POST",
+          headers: {
+            cookie: ownerCookie,
+            "content-type": "application/json",
+          },
+          body: jsonRequestBody(payload),
+        });
+
+      assert.equal((yield* postConfig()).status, 200);
+      const epochBefore = Option.getOrThrow(
+        yield* secrets.get(AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET),
+      );
+      yield* secrets.set(CONNECT_ACTOR_SUBJECT_SIGNING_SECRET_NAME, new Uint8Array([1]));
+
+      assert.equal((yield* postConfig()).status, 200);
+
+      const repairedSigner = Option.getOrThrow(
+        yield* secrets.get(CONNECT_ACTOR_SUBJECT_SIGNING_SECRET_NAME),
+      );
+      const repairedEpoch = Option.getOrThrow(
+        yield* secrets.get(AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET),
+      );
+      assert.equal(repairedSigner.length, 32);
+      assert.notDeepEqual(repairedEpoch, epochBefore);
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect("recovers Marketing authority when identical relay config loses sidecar state", () =>
+    Effect.gen(function* () {
+      const { config, services } = yield* buildAppUnderTest();
+      const secrets = Context.get(services, ServerSecretStore.ServerSecretStore);
+      const environmentAuth = Context.get(services, EnvironmentAuth.EnvironmentAuth);
+      const sessions = Context.get(services, SessionStore.SessionStore);
+      const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+      const relayConfigUrl = yield* getHttpServerUrl("/api/connect/relay-config");
+      const payload = {
+        relayUrl: "https://relay.example.test",
+        cloudUserId: "user_123",
+        environmentCredential: "t3env_test_credential",
+        cloudMintPublicKey: testCloudMintKeyPair.publicKey,
+        endpointRuntime: null,
+      };
+      const postConfig = () =>
+        fetchEffect(relayConfigUrl, {
+          method: "POST",
+          headers: {
+            cookie: ownerCookie,
+            "content-type": "application/json",
+          },
+          body: jsonRequestBody(payload),
+        });
+      const issueMarketingSession = (suffix: string) =>
+        Effect.gen(function* () {
+          const proofKeyThumbprint = `sidecar-recovery-${suffix}`;
+          const pairing = yield* environmentAuth.createVerifiedActorPairingLink({
+            identity: { issuer: "https://relay.example.test", subject: "user_123" },
+            proofKeyThumbprint,
+            ttl: Duration.minutes(5),
+            label: `Sidecar recovery ${suffix}`,
+          });
+          const exchanged = yield* environmentAuth.exchangeBootstrapCredentialForAccessToken(
+            pairing.credential,
+            undefined,
+            {
+              deviceType: "desktop",
+              os: "macOS",
+              browser: "Chrome",
+              ipAddress: "127.0.0.1",
+            },
+            { proofKeyThumbprint },
+          );
+          return yield* sessions.verify(exchanged.access_token);
+        });
+      const databasePath = NodePath.join(
+        config.baseDir,
+        "auldric-marketing",
+        "auth-provenance.sqlite",
+      );
+
+      assert.equal((yield* postConfig()).status, 200);
+      const firstSession = yield* issueMarketingSession("missing-link-row");
+      const firstEpoch = Option.getOrThrow(
+        yield* secrets.get(AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET),
+      );
+      const missingLinkDatabase = new NodeSqlite.DatabaseSync(databasePath);
+      missingLinkDatabase.prepare("DELETE FROM auldric_marketing_auth_cloud_link").run();
+      missingLinkDatabase.close();
+
+      assert.equal((yield* postConfig()).status, 200);
+      assert.notDeepEqual(
+        Option.getOrThrow(yield* secrets.get(AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET)),
+        firstEpoch,
+      );
+      assert.isTrue(
+        Option.isNone(yield* environmentAuth.resolveVerifiedActor(firstSession.sessionId)),
+      );
+
+      const secondSession = yield* issueMarketingSession("deleted-database");
+      const secondEpoch = Option.getOrThrow(
+        yield* secrets.get(AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET),
+      );
+      for (const path of [databasePath, `${databasePath}-wal`, `${databasePath}-shm`]) {
+        if (NodeFS.lstatSync(path, { throwIfNoEntry: false }) !== undefined) {
+          NodeFS.unlinkSync(path);
+        }
+      }
+
+      assert.equal((yield* postConfig()).status, 200);
+      assert.notDeepEqual(
+        Option.getOrThrow(yield* secrets.get(AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET)),
+        secondEpoch,
+      );
+      assert.isTrue(
+        Option.isNone(yield* environmentAuth.resolveVerifiedActor(secondSession.sessionId)),
+      );
+      const recovered = yield* issueMarketingSession("recovered");
+      assert.equal(
+        Option.getOrUndefined(yield* environmentAuth.resolveVerifiedActor(recovered.sessionId))
+          ?.subject,
+        "user_123",
+      );
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect("recovers relay config Marketing authority after a corrupt sidecar is repaired", () =>
+    Effect.gen(function* () {
+      const { config, services } = yield* buildAppUnderTest();
+      const secrets = Context.get(services, ServerSecretStore.ServerSecretStore);
+      const environmentAuth = Context.get(services, EnvironmentAuth.EnvironmentAuth);
+      const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+      const relayConfigUrl = yield* getHttpServerUrl("/api/connect/relay-config");
+      const payload = {
+        relayUrl: "https://relay.example.test",
+        cloudUserId: "user_123",
+        environmentCredential: "t3env_test_credential",
+        cloudMintPublicKey: testCloudMintKeyPair.publicKey,
+        endpointRuntime: null,
+      };
+      const postConfig = () =>
+        fetchEffect(relayConfigUrl, {
+          method: "POST",
+          headers: {
+            cookie: ownerCookie,
+            "content-type": "application/json",
+          },
+          body: jsonRequestBody(payload),
+        });
+      const databasePath = NodePath.join(
+        config.baseDir,
+        "auldric-marketing",
+        "auth-provenance.sqlite",
+      );
+
+      assert.equal((yield* postConfig()).status, 200);
+      const corruptDatabase = new NodeSqlite.DatabaseSync(databasePath);
+      corruptDatabase.exec(
+        "CREATE TABLE auldric_marketing_auth_unexpected (value TEXT NOT NULL) STRICT",
+      );
+      corruptDatabase.close();
+
+      assert.equal((yield* postConfig()).status, 200);
+      assert.isTrue(Option.isNone(yield* secrets.get(CONNECT_ACTOR_SUBJECT_SIGNING_SECRET_NAME)));
+      assert.isTrue(Option.isNone(yield* secrets.get(AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET)));
+
+      const repairedDatabase = new NodeSqlite.DatabaseSync(databasePath);
+      repairedDatabase.exec("DROP TABLE auldric_marketing_auth_unexpected");
+      repairedDatabase.close();
+
+      assert.equal((yield* postConfig()).status, 200);
+      assert.equal(
+        Option.getOrThrow(yield* secrets.get(CONNECT_ACTOR_SUBJECT_SIGNING_SECRET_NAME)).length,
+        32,
+      );
+      assert.isTrue(yield* environmentAuth.hasHealthyVerifiedActorCloudLink);
+      const pairing = yield* environmentAuth.createVerifiedActorPairingLink({
+        identity: { issuer: "https://relay.example.test", subject: "user_123" },
+        proofKeyThumbprint: "corrupt-sidecar-recovery",
+        ttl: Duration.minutes(5),
+        label: "Corrupt sidecar recovery",
+      });
+      assert.isString(pairing.credential);
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
   it.effect("does not expose internal cloud reconciliation over HTTP", () =>
     Effect.gen(function* () {
       yield* buildAppUnderTest();
@@ -2495,6 +2985,10 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       const appliedRuntimeConfigs: Array<unknown> = [];
       yield* buildAppUnderTest({
         layers: {
+          relayTrustAnchor: makeTestRelayTrustAnchor({
+            configuredRelayUrl: "https://transport.example.test",
+            relayIssuer: "https://relay.example.test",
+          }),
           cloudManagedEndpointRuntime: {
             applyConfig: (config) => {
               appliedRuntimeConfigs.push(config);
@@ -2513,10 +3007,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         },
       });
 
-      const cloudKeyPair = NodeCrypto.generateKeyPairSync("ed25519", {
-        privateKeyEncoding: { format: "pem", type: "pkcs8" },
-        publicKeyEncoding: { format: "pem", type: "spki" },
-      });
+      const cloudKeyPair = testCloudMintKeyPair;
       const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
       const relayConfigUrl = yield* getHttpServerUrl("/api/connect/relay-config");
       const unlinkUrl = yield* getHttpServerUrl("/api/connect/unlink");
@@ -2590,10 +3081,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       yield* buildAppUnderTest();
 
-      const cloudKeyPair = NodeCrypto.generateKeyPairSync("ed25519", {
-        privateKeyEncoding: { format: "pem", type: "pkcs8" },
-        publicKeyEncoding: { format: "pem", type: "spki" },
-      });
+      const cloudKeyPair = testCloudMintKeyPair;
       const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
       const relayConfigUrl = yield* getHttpServerUrl("/api/connect/relay-config");
       const relayConfigResponse = yield* fetchEffect(relayConfigUrl, {
@@ -2649,10 +3137,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       yield* buildAppUnderTest();
 
-      const cloudKeyPair = NodeCrypto.generateKeyPairSync("ed25519", {
-        privateKeyEncoding: { format: "pem", type: "pkcs8" },
-        publicKeyEncoding: { format: "pem", type: "spki" },
-      });
+      const cloudKeyPair = testCloudMintKeyPair;
       const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
       const relayConfigUrl = yield* getHttpServerUrl("/api/connect/relay-config");
       const relayConfigResponse = yield* fetchEffect(relayConfigUrl, {
@@ -2785,10 +3270,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       yield* buildAppUnderTest();
 
-      const cloudKeyPair = NodeCrypto.generateKeyPairSync("ed25519", {
-        privateKeyEncoding: { format: "pem", type: "pkcs8" },
-        publicKeyEncoding: { format: "pem", type: "spki" },
-      });
+      const cloudKeyPair = testCloudMintKeyPair;
       const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
       const relayConfigUrl = yield* getHttpServerUrl("/api/connect/relay-config");
       const relayConfigResponse = yield* fetchEffect(relayConfigUrl, {
@@ -2845,10 +3327,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       yield* buildAppUnderTest();
 
-      const cloudKeyPair = NodeCrypto.generateKeyPairSync("ed25519", {
-        privateKeyEncoding: { format: "pem", type: "pkcs8" },
-        publicKeyEncoding: { format: "pem", type: "spki" },
-      });
+      const cloudKeyPair = testCloudMintKeyPair;
       const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
       const relayConfigUrl = yield* getHttpServerUrl("/api/connect/relay-config");
       const relayConfigResponse = yield* fetchEffect(relayConfigUrl, {
@@ -2904,12 +3383,16 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     "validates cloud proofs against the configured relay issuer, not the transport URL",
     () =>
       Effect.gen(function* () {
-        yield* buildAppUnderTest();
-
-        const cloudKeyPair = NodeCrypto.generateKeyPairSync("ed25519", {
-          privateKeyEncoding: { format: "pem", type: "pkcs8" },
-          publicKeyEncoding: { format: "pem", type: "spki" },
+        yield* buildAppUnderTest({
+          layers: {
+            relayTrustAnchor: makeTestRelayTrustAnchor({
+              configuredRelayUrl: "https://transport.example.test",
+              relayIssuer: "https://relay.example.test",
+            }),
+          },
         });
+
+        const cloudKeyPair = testCloudMintKeyPair;
         const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
         const relayConfigUrl = yield* getHttpServerUrl("/api/connect/relay-config");
         const relayConfigResponse = yield* fetchEffect(relayConfigUrl, {
@@ -2986,10 +3469,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         },
       });
 
-      const cloudKeyPair = NodeCrypto.generateKeyPairSync("ed25519", {
-        privateKeyEncoding: { format: "pem", type: "pkcs8" },
-        publicKeyEncoding: { format: "pem", type: "spki" },
-      });
+      const cloudKeyPair = testCloudMintKeyPair;
       const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
       const relayConfigUrl = yield* getHttpServerUrl("/api/connect/relay-config");
       const relayConfigResponse = yield* fetchEffect(relayConfigUrl, {
@@ -3055,10 +3535,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       yield* buildAppUnderTest();
 
-      const cloudKeyPair = NodeCrypto.generateKeyPairSync("ed25519", {
-        privateKeyEncoding: { format: "pem", type: "pkcs8" },
-        publicKeyEncoding: { format: "pem", type: "spki" },
-      });
+      const cloudKeyPair = testCloudMintKeyPair;
       const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
       const relayConfigUrl = yield* getHttpServerUrl("/api/connect/relay-config");
       const relayConfigResponse = yield* fetchEffect(relayConfigUrl, {
@@ -3122,10 +3599,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       yield* buildAppUnderTest();
 
-      const cloudKeyPair = NodeCrypto.generateKeyPairSync("ed25519", {
-        privateKeyEncoding: { format: "pem", type: "pkcs8" },
-        publicKeyEncoding: { format: "pem", type: "spki" },
-      });
+      const cloudKeyPair = testCloudMintKeyPair;
       const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
       const relayConfigUrl = yield* getHttpServerUrl("/api/connect/relay-config");
       const relayConfigResponse = yield* fetchEffect(relayConfigUrl, {
@@ -3173,10 +3647,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       yield* buildAppUnderTest();
 
-      const cloudKeyPair = NodeCrypto.generateKeyPairSync("ed25519", {
-        privateKeyEncoding: { format: "pem", type: "pkcs8" },
-        publicKeyEncoding: { format: "pem", type: "spki" },
-      });
+      const cloudKeyPair = testCloudMintKeyPair;
       const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
       const relayConfigUrl = yield* getHttpServerUrl("/api/connect/relay-config");
       const relayConfigResponse = yield* fetchEffect(relayConfigUrl, {
@@ -3224,10 +3695,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       yield* buildAppUnderTest();
 
-      const cloudKeyPair = NodeCrypto.generateKeyPairSync("ed25519", {
-        privateKeyEncoding: { format: "pem", type: "pkcs8" },
-        publicKeyEncoding: { format: "pem", type: "spki" },
-      });
+      const cloudKeyPair = testCloudMintKeyPair;
       const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
       const relayConfigUrl = yield* getHttpServerUrl("/api/connect/relay-config");
       const relayConfigResponse = yield* fetchEffect(relayConfigUrl, {
@@ -3289,10 +3757,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       yield* buildAppUnderTest();
 
-      const cloudKeyPair = NodeCrypto.generateKeyPairSync("ed25519", {
-        privateKeyEncoding: { format: "pem", type: "pkcs8" },
-        publicKeyEncoding: { format: "pem", type: "spki" },
-      });
+      const cloudKeyPair = testCloudMintKeyPair;
       const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
       const relayConfigUrl = yield* getHttpServerUrl("/api/connect/relay-config");
       const relayConfigResponse = yield* fetchEffect(relayConfigUrl, {
@@ -3339,10 +3804,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       yield* buildAppUnderTest();
 
-      const cloudKeyPair = NodeCrypto.generateKeyPairSync("ed25519", {
-        privateKeyEncoding: { format: "pem", type: "pkcs8" },
-        publicKeyEncoding: { format: "pem", type: "spki" },
-      });
+      const cloudKeyPair = testCloudMintKeyPair;
       const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
       const relayConfigUrl = yield* getHttpServerUrl("/api/connect/relay-config");
       const relayConfigResponse = yield* fetchEffect(relayConfigUrl, {

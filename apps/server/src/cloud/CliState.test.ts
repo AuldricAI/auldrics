@@ -5,9 +5,11 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { CONNECT_ACTOR_SUBJECT_SIGNING_SECRET_NAME } from "../auth/utils.ts";
 import { ServerConfig } from "../config.ts";
 import * as CliState from "./CliState.ts";
 import {
+  AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET,
   CLOUD_ENDPOINT_RUNTIME_CONFIG,
   CLOUD_LINKED_USER_ID,
   CLOUD_MINT_PUBLIC_KEY,
@@ -23,6 +25,8 @@ const persistedCloudLinkSecrets = [
   RELAY_ISSUER_SECRET,
   RELAY_ENVIRONMENT_CREDENTIAL_SECRET,
   CLOUD_MINT_PUBLIC_KEY,
+  AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET,
+  CONNECT_ACTOR_SUBJECT_SIGNING_SECRET_NAME,
   CLOUD_ENDPOINT_RUNTIME_CONFIG,
   PUBLISH_AGENT_ACTIVITY_SECRET,
 ] as const;

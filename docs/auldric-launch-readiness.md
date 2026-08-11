@@ -28,14 +28,14 @@ failure recovery, and exact Dev payload/import invariance.
 
 ## Gates
 
-| Gate                      | Owner                 | Exit condition                                                             |
-| ------------------------- | --------------------- | -------------------------------------------------------------------------- |
-| T3 baseline and authority | #2, #17               | Pin/guard passes and active guidance is reconciled                         |
-| Donor classification      | #14                   | Every retained requirement has owner, seam, migration, rollback, and proof |
-| Domain and access         | #4, #5, #6            | Explicit reversible domain plus verified actor and organization isolation  |
-| Canonical Marketing core  | #8, #9, #11, #18, #19 | Persistence, evidence, provenance, Day 0, and typed workflows pass         |
-| Product surfaces          | #13 and #21-#27       | Approved UI/public surfaces cover required states                          |
-| Final release proof       | #15                   | Complete two-user journey and unchanged native Dev proof                   |
+| Gate                      | Owner                 | Exit condition                                                                                                              |
+| ------------------------- | --------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| T3 baseline and authority | #2, #17               | Pin/guard passes and active guidance is reconciled                                                                          |
+| Donor classification      | #14                   | Every retained requirement has owner, seam, migration, rollback, and proof                                                  |
+| Domain and access         | #4, #5, #6            | Explicit reversible domain, accepted generic actor seam, deployed matching relay trust metadata, and organization isolation |
+| Canonical Marketing core  | #8, #9, #11, #18, #19 | Persistence, evidence, provenance, Day 0, and typed workflows pass                                                          |
+| Product surfaces          | #13 and #21-#27       | Approved UI/public surfaces cover required states                                                                           |
+| Final release proof       | #15                   | Complete two-user journey and unchanged native Dev proof                                                                    |
 
 No gate is satisfied by legacy status, copied code, a static mock, or a generated preview. The
 static Auldric information site and native T3 functionality must not be presented as completed

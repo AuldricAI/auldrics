@@ -8,9 +8,11 @@ import * as NodeURL from "node:url";
 const canonicalUpstreamRepository = "https://github.com/pingdotgg/t3code.git";
 const defaultConfigPath = ".auldric/t3-baseline.json";
 const generatedLockfileVerification =
-  "pnpm --filter=@auldric/public... --filter=@auldric/marketing-domain... --filter=t3... install --frozen-lockfile --offline && pnpm --filter @auldric/public --filter @auldric/marketing-domain test && pnpm --dir apps/server test src/auth/AuldricMarketingAuthorization.test.ts";
+  "pnpm --filter=@auldric/public... --filter=@auldric/marketing-domain... --filter=@t3tools/scripts... --filter=@t3tools/web... --filter=@t3tools/mobile... --filter=t3... --filter=t3code-relay... --filter=@t3tools/shared... --filter=@t3tools/contracts... install --frozen-lockfile --offline && pnpm --filter @auldric/public --filter @auldric/marketing-domain test && pnpm --dir apps/server test src/auth/AuldricMarketingAuthorization.test.ts";
 const marketingAuthorizationVerification =
   "pnpm --dir apps/server test src/auth/AuldricMarketingAuthorization.test.ts && pnpm --dir apps/server typecheck";
+const relayTrustVerification =
+  "pnpm --dir packages/contracts test src/relay.test.ts && pnpm --dir packages/contracts typecheck && pnpm --dir infra/relay test src/http/Api.test.ts && pnpm --dir infra/relay typecheck && pnpm --dir apps/server test src/cloud/AuldricRelayTrustAnchor.test.ts src/cloud/http.test.ts src/cloud/CliState.test.ts && pnpm --dir apps/server test src/server.test.ts -t 'relay config|cloud mint|cloud health|T3 Connect|cloud link state|unlinks local cloud' && pnpm --dir apps/server typecheck && pnpm --dir apps/web test src/cloud/linkEnvironment.test.ts && pnpm --dir apps/mobile test src/features/cloud/linkEnvironment.test.ts";
 const generatedDistributionTests = new Map<string, string>([
   ["pnpm-lock.yaml", generatedLockfileVerification],
 ]);
@@ -30,7 +32,13 @@ const declaredBaselineTests = new Map<string, ReadonlyArray<DeclaredCommandStep>
         args: [
           "--filter=@auldric/public...",
           "--filter=@auldric/marketing-domain...",
+          "--filter=@t3tools/scripts...",
+          "--filter=@t3tools/web...",
+          "--filter=@t3tools/mobile...",
           "--filter=t3...",
+          "--filter=t3code-relay...",
+          "--filter=@t3tools/shared...",
+          "--filter=@t3tools/contracts...",
           "install",
           "--frozen-lockfile",
           "--offline",
@@ -45,6 +53,70 @@ const declaredBaselineTests = new Map<string, ReadonlyArray<DeclaredCommandStep>
       {
         command: "pnpm",
         args: ["--dir", "apps/server", "test", "src/auth/AuldricMarketingAuthorization.test.ts"],
+        shell: false,
+      },
+    ],
+  ],
+  [
+    relayTrustVerification,
+    [
+      {
+        command: "pnpm",
+        args: ["--dir", "packages/contracts", "test", "src/relay.test.ts"],
+        shell: false,
+      },
+      {
+        command: "pnpm",
+        args: ["--dir", "packages/contracts", "typecheck"],
+        shell: false,
+      },
+      {
+        command: "pnpm",
+        args: ["--dir", "infra/relay", "test", "src/http/Api.test.ts"],
+        shell: false,
+      },
+      {
+        command: "pnpm",
+        args: ["--dir", "infra/relay", "typecheck"],
+        shell: false,
+      },
+      {
+        command: "pnpm",
+        args: [
+          "--dir",
+          "apps/server",
+          "test",
+          "src/cloud/AuldricRelayTrustAnchor.test.ts",
+          "src/cloud/http.test.ts",
+          "src/cloud/CliState.test.ts",
+        ],
+        shell: false,
+      },
+      {
+        command: "pnpm",
+        args: [
+          "--dir",
+          "apps/server",
+          "test",
+          "src/server.test.ts",
+          "-t",
+          "relay config|cloud mint|cloud health|T3 Connect|cloud link state|unlinks local cloud",
+        ],
+        shell: false,
+      },
+      {
+        command: "pnpm",
+        args: ["--dir", "apps/server", "typecheck"],
+        shell: false,
+      },
+      {
+        command: "pnpm",
+        args: ["--dir", "apps/web", "test", "src/cloud/linkEnvironment.test.ts"],
+        shell: false,
+      },
+      {
+        command: "pnpm",
+        args: ["--dir", "apps/mobile", "test", "src/features/cloud/linkEnvironment.test.ts"],
         shell: false,
       },
     ],

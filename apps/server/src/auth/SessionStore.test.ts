@@ -1,8 +1,11 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { AuthSessionId } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
@@ -34,6 +37,19 @@ const makeSessionStoreLayer = (
     Layer.provide(SqlitePersistenceMemory),
     Layer.provide(ServerSecretStore.layer),
     Layer.provide(makeServerConfigLayer(overrides)),
+  );
+
+const makeSessionStoreWithActorProvenanceLayer = (
+  actorProvenance: AuldricConnectActorProvenance.AuldricConnectActorProvenance["Service"],
+) =>
+  Layer.effect(SessionStore.SessionStore, SessionStore.make).pipe(
+    Layer.provide(AuthSessions.layer),
+    Layer.provide(
+      Layer.succeed(AuldricConnectActorProvenance.AuldricConnectActorProvenance, actorProvenance),
+    ),
+    Layer.provide(ServerSecretStore.layer),
+    Layer.provide(SqlitePersistenceMemory),
+    Layer.provide(makeServerConfigLayer()),
   );
 
 const repositoryFailure = new PersistenceSqlError({
@@ -86,6 +102,124 @@ it.layer(NodeServices.layer)("SessionStore.layer", (it) => {
       expect(verified.expiresAt?.toString()).toBe(issued.expiresAt.toString());
     }).pipe(Effect.provide(makeSessionStoreLayer())),
   );
+
+  it.effect("keeps native DPoP HTTP and WebSocket verification out of Marketing provenance", () => {
+    const provenanceCalls: string[] = [];
+    const logMessages: string[] = [];
+    const unexpected = (operation: string) =>
+      Effect.sync(() => provenanceCalls.push(operation)).pipe(
+        Effect.andThen(Effect.die(`unexpected Marketing provenance operation: ${operation}`)),
+      );
+    const actorProvenance = AuldricConnectActorProvenance.AuldricConnectActorProvenance.of({
+      stateRoot: "/unused-marketing-state",
+      databasePath: "/unused-marketing-state/actor.sqlite",
+      establishLink: unexpected("establishLink"),
+      invalidateLink: unexpected("invalidateLink"),
+      hasHealthyActiveLink: unexpected("hasHealthyActiveLink"),
+      issueCarrier: () => unexpected("issueCarrier"),
+      withActiveCarrier: () => unexpected("withActiveCarrier"),
+      bindSession: () => unexpected("bindSession"),
+      resolve: () =>
+        Effect.sync(() => provenanceCalls.push("resolve")).pipe(
+          Effect.andThen(
+            Effect.fail(
+              new AuldricConnectActorProvenance.ActorProvenanceUnavailableError({
+                cause: new Error("sidecar probe must remain untouched"),
+              }),
+            ),
+          ),
+        ),
+      deleteSessions: () => unexpected("deleteSessions"),
+    });
+    const logger = Logger.make<unknown, void>(({ message }) => {
+      logMessages.push(String(message));
+    });
+
+    return Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const issued = yield* sessions.issue({
+        method: "dpop-access-token",
+        subject: "native-dpop",
+        proofKeyThumbprint: "native-proof-key",
+      });
+      const websocket = yield* sessions.issueWebSocketToken(issued.sessionId);
+      const httpPrincipal = yield* sessions.verify(issued.token);
+      const websocketPrincipal = yield* sessions.verifyWebSocketToken(websocket.token);
+
+      expect(httpPrincipal.subject).toBe("native-dpop");
+      expect(websocketPrincipal.subject).toBe("native-dpop");
+      expect("verifiedActor" in httpPrincipal).toBe(false);
+      expect("verifiedActor" in websocketPrincipal).toBe(false);
+      expect(provenanceCalls).toEqual([]);
+      expect(logMessages.some((message) => message.includes("Marketing actor revalidation"))).toBe(
+        false,
+      );
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          makeSessionStoreWithActorProvenanceLayer(actorProvenance),
+          Logger.layer([logger], { mergeWithExisting: false }),
+        ),
+      ),
+    );
+  });
+  it.effect("withholds an ambiguous bound session and returns a fresh actorless session", () => {
+    let ambiguousSessionId: string | undefined;
+    const unused = () => Effect.die("unused Marketing provenance operation");
+    const actorProvenance = AuldricConnectActorProvenance.AuldricConnectActorProvenance.of({
+      stateRoot: "/unused-marketing-state",
+      databasePath: "/unused-marketing-state/actor.sqlite",
+      establishLink: unused(),
+      invalidateLink: unused(),
+      hasHealthyActiveLink: unused(),
+      issueCarrier: unused,
+      withActiveCarrier: () => unused(),
+      bindSession: (input) =>
+        Effect.gen(function* () {
+          yield* input.createNativeSession;
+          ambiguousSessionId = input.sessionId;
+          yield* input.rollbackNativeSession;
+          return yield* new AuldricConnectActorProvenance.ActorProvenanceUnavailableError({
+            cause: new Error("injected post-commit sidecar failure"),
+          });
+        }),
+      resolve: (sessionId) =>
+        Effect.succeed(
+          sessionId === ambiguousSessionId
+            ? Option.some({
+                source: "t3-connect" as const,
+                assurance: "relay-signed-dpop" as const,
+                issuer: "https://relay.example.test",
+                subject: "stale-actor",
+              })
+            : Option.none(),
+        ),
+      deleteSessions: () => Effect.void,
+    });
+
+    return Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const issued = yield* sessions.issue({
+        method: "dpop-access-token",
+        subject:
+          "t3-connect:cloud-user:v2:https%3A%2F%2Frelay%2Eexample%2Etest.user_123.generation-1.signature",
+        proofKeyThumbprint: "proof-key",
+      });
+      const active = yield* sessions.listActive();
+
+      expect(ambiguousSessionId).toBeDefined();
+      expect(issued.sessionId).not.toBe(ambiguousSessionId);
+      expect((yield* sessions.verify(issued.token)).subject).toBe("cloud-connect");
+      expect(active.map((session) => session.sessionId)).toEqual([issued.sessionId]);
+      expect(active.some((session) => session.sessionId === ambiguousSessionId)).toBe(false);
+      expect(
+        Option.isNone(
+          yield* sessions.resolveVerifiedActor(AuthSessionId.make(ambiguousSessionId ?? "missing")),
+        ),
+      ).toBe(true);
+      expect(Option.isNone(yield* sessions.resolveVerifiedActor(issued.sessionId))).toBe(true);
+    }).pipe(Effect.provide(makeSessionStoreWithActorProvenanceLayer(actorProvenance)));
+  });
   it.effect("rejects malformed session tokens", () =>
     Effect.gen(function* () {
       const sessions = yield* SessionStore.SessionStore;

@@ -1,5 +1,8 @@
+// @effect-diagnostics nodeBuiltinImport:off - exercises Ed25519 CLI relay-link compatibility.
+import * as NodeCrypto from "node:crypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -18,6 +21,7 @@ import { EnvironmentId } from "@t3tools/contracts";
 import { RelayClientTracer } from "@t3tools/shared/relayTracing";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { CONNECT_ACTOR_SUBJECT_SIGNING_SECRET_NAME } from "../auth/utils.ts";
 import * as ServerConfigModule from "../config.ts";
 import { writeServiceState } from "../serviceLauncher.ts";
 import {
@@ -30,8 +34,14 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { CLOUD_CLI_DESIRED_LINK_SECRET } from "./CliState.ts";
 import * as CliTokenManager from "./CliTokenManager.ts";
 import type { RelayLinkProofRequest } from "@t3tools/contracts/relay";
-import { CLOUD_ENDPOINT_RUNTIME_CONFIG, RELAY_URL_SECRET } from "./config.ts";
 import {
+  AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET,
+  CLOUD_ENDPOINT_RUNTIME_CONFIG,
+  RELAY_URL_SECRET,
+} from "./config.ts";
+import * as AuldricRelayTrustAnchor from "./AuldricRelayTrustAnchor.ts";
+import {
+  cloudReplaySecretName,
   consumeCloudReplayGuards,
   isSupportedLinkProviderKind,
   linkProofScopes,
@@ -92,6 +102,77 @@ it("preserves messages surfaced by cloud 500 responses", () => {
 });
 
 describe("consumeCloudReplayGuards", () => {
+  it("hashes signed values into fixed, domain-separated secret names", () => {
+    const signedValue = "../outside/secret\\u0000with/slashes";
+    const mintJti = cloudReplaySecretName("mint-jti", signedValue);
+    const mintNonce = cloudReplaySecretName("mint-nonce", signedValue);
+
+    expect(mintJti).toMatch(/^cloud-mint-jti-sha256-[0-9a-f]{64}$/u);
+    expect(mintNonce).toMatch(/^cloud-mint-nonce-sha256-[0-9a-f]{64}$/u);
+    expect(mintJti).not.toBe(mintNonce);
+    expect(mintJti).not.toContain(signedValue);
+    expect(mintNonce).not.toContain(signedValue);
+  });
+
+  it.effect("contains adversarial replay identifiers inside the secret directory", () =>
+    Effect.gen(function* () {
+      const secrets = yield* ServerSecretStore.ServerSecretStore;
+      const config = yield* ServerConfigModule.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const absoluteEscape = path.join(
+        path.dirname(config.baseDir),
+        `${path.basename(config.baseDir)}-absolute-replay-escape`,
+      );
+      const signedValues = [
+        "../escaped",
+        "../../../../tmp/relative-replay-escape",
+        absoluteEscape,
+        "..\\escaped\\windows",
+        "%2e%2e%2fencoded",
+        "nul\0separator",
+        "\u2215unicode-slash\u2044",
+        "a".repeat(8_192),
+      ];
+      const names = signedValues.flatMap((value) => [
+        cloudReplaySecretName("mint-jti", value),
+        cloudReplaySecretName("mint-nonce", value),
+        cloudReplaySecretName("health-jti", value),
+        cloudReplaySecretName("health-nonce", value),
+      ]);
+
+      expect(new Set(names).size).toBe(names.length);
+      expect(
+        names.every((name) =>
+          /^cloud-(?:mint|health)-(?:jti|nonce)-sha256-[0-9a-f]{64}$/u.test(name),
+        ),
+      ).toBe(true);
+
+      const consumed = yield* consumeCloudReplayGuards({
+        secrets,
+        names,
+        value: new TextEncoder().encode("consumed"),
+      });
+      const entries = yield* fs.readDirectory(config.secretsDir);
+
+      expect(consumed).toBe(true);
+      expect(entries.sort()).toEqual(names.map((name) => `${name}.bin`).sort());
+      expect(yield* fs.exists(path.join(config.stateDir, "escaped.bin"))).toBe(false);
+      expect(yield* fs.exists(`${absoluteEscape}.bin`)).toBe(false);
+    }).pipe(
+      Effect.provide(
+        ServerSecretStore.layer.pipe(
+          Layer.provideMerge(
+            ServerConfigModule.layerTest(process.cwd(), {
+              prefix: "t3-cloud-replay-containment-test-",
+            }),
+          ),
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+  );
+
   it.effect("reports already-created guards as replay conflicts", () =>
     Effect.gen(function* () {
       const consumed = yield* consumeCloudReplayGuards({
@@ -216,6 +297,12 @@ describe("reconcileDesiredCloudLink", () => {
         EnvironmentAuth.EnvironmentAuth.of({} as EnvironmentAuth.EnvironmentAuth["Service"]),
       ),
       Effect.provideService(
+        AuldricRelayTrustAnchor.AuldricRelayTrustAnchor,
+        AuldricRelayTrustAnchor.AuldricRelayTrustAnchor.of({
+          resolve: unusedSecretStoreOperation,
+        }),
+      ),
+      Effect.provideService(
         CliTokenManager.CloudCliTokenManager,
         CliTokenManager.CloudCliTokenManager.of({
           get: unusedSecretStoreOperation(),
@@ -232,6 +319,177 @@ describe("reconcileDesiredCloudLink", () => {
       Effect.provide(NodeServices.layer),
     ),
   );
+
+  it.effect("keeps the CLI link flow compatible with independently fetched relay metadata", () => {
+    const relayKeyPair = NodeCrypto.generateKeyPairSync("ed25519", {
+      privateKeyEncoding: { format: "pem", type: "pkcs8" },
+      publicKeyEncoding: { format: "pem", type: "spki" },
+    });
+    const values = new Map<string, Uint8Array>();
+    const secretStore: ServerSecretStore.ServerSecretStore["Service"] = {
+      get: (name) => Effect.sync(() => Option.fromNullishOr(values.get(name))),
+      set: (name, value) =>
+        Effect.sync(() => {
+          values.set(name, Uint8Array.from(value));
+        }),
+      create: (name, value) =>
+        Effect.suspend(() => {
+          if (values.has(name)) return Effect.fail(storeFailure("AlreadyExists"));
+          values.set(name, Uint8Array.from(value));
+          return Effect.void;
+        }),
+      getOrCreateRandom: unusedSecretStoreOperation,
+      remove: (name) =>
+        Effect.sync(() => {
+          values.delete(name);
+        }),
+    };
+    const requests: Array<{ readonly method: string; readonly url: string }> = [];
+    const httpClient = HttpClient.make((request) => {
+      requests.push({ method: request.method, url: request.url });
+      const body = request.url.endsWith("/.well-known/t3-connect-relay")
+        ? {
+            schemaVersion: 1,
+            relayIssuer: "https://relay.example.test",
+            cloudMintPublicKey: relayKeyPair.publicKey,
+          }
+        : request.url.endsWith("/v1/client/environment-link-challenges")
+          ? {
+              challenge: "cli-link-challenge",
+              expiresAt: "2026-08-11T03:00:00.000Z",
+            }
+          : {
+              ok: true,
+              cloudUserId: "cli-user",
+              environmentId: "env_cli",
+              endpoint: {
+                httpBaseUrl: "http://127.0.0.1:3774",
+                wsBaseUrl: "ws://127.0.0.1:3774",
+                providerKind: "cloudflare_tunnel",
+              },
+              endpointRuntime: null,
+              relayIssuer: "https://relay.example.test",
+              environmentCredential: "cli-environment-credential",
+              cloudMintPublicKey: relayKeyPair.publicKey,
+            };
+      return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(body)));
+    });
+    const actorLifecycle: Array<string> = [];
+    const environmentAuth = EnvironmentAuth.EnvironmentAuth.of({
+      invalidateVerifiedActorCloudLink: Effect.sync(() => {
+        actorLifecycle.push("invalidate");
+        values.delete(CONNECT_ACTOR_SUBJECT_SIGNING_SECRET_NAME);
+        values.delete(AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET);
+      }),
+      establishVerifiedActorCloudLink: Effect.sync(() => {
+        actorLifecycle.push("establish");
+        values.set(CONNECT_ACTOR_SUBJECT_SIGNING_SECRET_NAME, new Uint8Array(32).fill(7));
+      }),
+      hasHealthyVerifiedActorCloudLink: Effect.succeed(true),
+    } as unknown as EnvironmentAuth.EnvironmentAuth["Service"]);
+    const relayTrustAnchor = AuldricRelayTrustAnchor.AuldricRelayTrustAnchor.of({
+      resolve: (payload) =>
+        AuldricRelayTrustAnchor.resolveAuldricRelayTrustAnchorWith(
+          {
+            configuredRelayUrl: "https://relay.example.test",
+            httpClient,
+          },
+          payload,
+        ),
+    });
+
+    return Effect.gen(function* () {
+      const result = yield* reconcileDesiredCloudLink("http://127.0.0.1:3774");
+      const signer = Uint8Array.from(values.get(CONNECT_ACTOR_SUBJECT_SIGNING_SECRET_NAME) ?? []);
+      const epoch = Uint8Array.from(values.get(AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET) ?? []);
+      const replayed = yield* reconcileDesiredCloudLink("http://127.0.0.1:3774");
+
+      expect(result.ok).toBe(true);
+      expect(replayed.ok).toBe(true);
+      expect(actorLifecycle).toEqual(["invalidate", "establish"]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "https://relay.example.test/v1/client/environment-link-challenges",
+        },
+        {
+          method: "POST",
+          url: "https://relay.example.test/v1/client/environment-links",
+        },
+        {
+          method: "GET",
+          url: "https://relay.example.test/.well-known/t3-connect-relay",
+        },
+        {
+          method: "POST",
+          url: "https://relay.example.test/v1/client/environment-link-challenges",
+        },
+        {
+          method: "POST",
+          url: "https://relay.example.test/v1/client/environment-links",
+        },
+        {
+          method: "GET",
+          url: "https://relay.example.test/.well-known/t3-connect-relay",
+        },
+      ]);
+      expect(values.get(CONNECT_ACTOR_SUBJECT_SIGNING_SECRET_NAME)).toEqual(signer);
+      expect(values.get(AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET)).toEqual(epoch);
+      expect(new TextDecoder().decode(values.get(RELAY_URL_SECRET))).toBe(
+        "https://relay.example.test",
+      );
+    }).pipe(
+      Effect.provideService(ServerSecretStore.ServerSecretStore, secretStore),
+      Effect.provideService(
+        ServerEnvironment.ServerEnvironment,
+        ServerEnvironment.ServerEnvironment.of({
+          getEnvironmentId: Effect.succeed(EnvironmentId.make("env_cli")),
+          getDescriptor: Effect.succeed({
+            environmentId: EnvironmentId.make("env_cli"),
+            label: "CLI test environment",
+            platform: { os: "darwin", arch: "arm64" },
+            serverVersion: "0.0.0-test",
+            capabilities: { repositoryIdentity: true },
+          }),
+        }),
+      ),
+      Effect.provideService(
+        ManagedEndpointRuntime.CloudManagedEndpointRuntime,
+        ManagedEndpointRuntime.CloudManagedEndpointRuntime.of({
+          applyConfig: () => Effect.succeed({ status: "disabled" }),
+        }),
+      ),
+      Effect.provideService(EnvironmentAuth.EnvironmentAuth, environmentAuth),
+      Effect.provideService(
+        CliTokenManager.CloudCliTokenManager,
+        CliTokenManager.CloudCliTokenManager.of({
+          get: unusedSecretStoreOperation(),
+          getExisting: Effect.succeed(
+            Option.some({
+              accessToken: "cli-access-token",
+              refreshToken: "cli-refresh-token",
+              expiresAtEpochMs: Number.MAX_SAFE_INTEGER,
+            }),
+          ),
+          hasCredential: unusedSecretStoreOperation(),
+          store: () => unusedSecretStoreOperation(),
+          clear: unusedSecretStoreOperation(),
+        }),
+      ),
+      Effect.provideService(HttpClient.HttpClient, httpClient),
+      Effect.provideService(AuldricRelayTrustAnchor.AuldricRelayTrustAnchor, relayTrustAnchor),
+      Effect.provide(
+        Layer.mergeAll(
+          ConfigProvider.layer(
+            ConfigProvider.fromEnv({
+              env: { T3CODE_RELAY_URL: "https://relay.example.test" },
+            }),
+          ),
+          NodeServices.layer,
+        ),
+      ),
+    );
+  });
 });
 
 describe("releaseManagedTunnelOnShutdown", () => {

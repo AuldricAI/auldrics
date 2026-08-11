@@ -35,6 +35,8 @@ export type AuldricMarketingStateRootError =
   | AuldricMarketingStateRootInvalidError
   | AuldricMarketingStateRootUnavailableError;
 
+const isAuldricMarketingStateRootInvalidError = Schema.is(AuldricMarketingStateRootInvalidError);
+
 export class AuldricMarketingStateRoot extends Context.Service<
   AuldricMarketingStateRoot,
   {
@@ -61,22 +63,58 @@ function requestedStateRoot(config: ServerConfig.ServerConfig["Service"]): strin
   return requestedPath;
 }
 
-function prepareStateRoot(config: ServerConfig.ServerConfig["Service"]): string {
-  const requestedPath = requestedStateRoot(config);
-  const rootExisted = NodeFS.existsSync(requestedPath);
-  NodeFS.mkdirSync(requestedPath, { recursive: true, mode: 0o700 });
-  const stateRoot = NodeFS.realpathSync(requestedPath);
-  const canonicalT3StateDir = NodeFS.existsSync(config.stateDir)
-    ? NodeFS.realpathSync(config.stateDir)
-    : NodePath.resolve(config.stateDir);
+function canonicalPathWithoutCreating(path: string): string {
+  const missingSegments: Array<string> = [];
+  let existingPath = path;
+  while (!NodeFS.existsSync(existingPath)) {
+    const parent = NodePath.dirname(existingPath);
+    if (parent === existingPath) return NodePath.resolve(path);
+    missingSegments.unshift(NodePath.basename(existingPath));
+    existingPath = parent;
+  }
+  return NodePath.resolve(NodeFS.realpathSync(existingPath), ...missingSegments);
+}
+
+function pathsOverlap(left: string, right: string): boolean {
+  const contains = (parent: string, candidate: string) => {
+    const relative = NodePath.relative(parent, candidate);
+    return (
+      relative === "" ||
+      (relative !== ".." &&
+        !relative.startsWith(`..${NodePath.sep}`) &&
+        !NodePath.isAbsolute(relative))
+    );
+  };
+  return contains(left, right) || contains(right, left);
+}
+
+function assertStateRootDisjoint(
+  config: ServerConfig.ServerConfig["Service"],
+  stateRoot: string,
+): void {
+  const canonicalStateRoot = canonicalPathWithoutCreating(stateRoot);
+  const canonicalT3StateDir = canonicalPathWithoutCreating(config.stateDir);
+  const canonicalT3Database = canonicalPathWithoutCreating(config.dbPath);
   if (
-    stateRoot === canonicalT3StateDir ||
-    stateRoot.startsWith(`${canonicalT3StateDir}${NodePath.sep}`)
+    pathsOverlap(canonicalStateRoot, canonicalT3StateDir) ||
+    pathsOverlap(canonicalStateRoot, canonicalT3Database)
   ) {
     throw new AuldricMarketingStateRootInvalidError({});
   }
+}
+
+function prepareStateRoot(
+  config: ServerConfig.ServerConfig["Service"],
+  requestedPath: string,
+): string {
+  assertStateRootDisjoint(config, requestedPath);
+  const rootExisted = NodeFS.existsSync(requestedPath);
+  NodeFS.mkdirSync(requestedPath, { recursive: true, mode: 0o700 });
+  const stateRoot = NodeFS.realpathSync(requestedPath);
+  assertStateRootDisjoint(config, stateRoot);
 
   const markerPath = NodePath.join(stateRoot, STATE_ROOT_MARKER);
+  const markerStat = NodeFS.lstatSync(markerPath, { throwIfNoEntry: false });
   if (!rootExisted) {
     NodeFS.writeFileSync(markerPath, STATE_ROOT_MARKER_CONTENT, {
       encoding: "utf8",
@@ -84,9 +122,10 @@ function prepareStateRoot(config: ServerConfig.ServerConfig["Service"]): string 
       mode: 0o600,
     });
     NodeFS.chmodSync(stateRoot, 0o700);
-  } else if (NodeFS.existsSync(markerPath)) {
+  } else if (markerStat !== undefined) {
     if (
-      NodeFS.lstatSync(markerPath).isSymbolicLink() ||
+      markerStat.isSymbolicLink() ||
+      !markerStat.isFile() ||
       NodeFS.readFileSync(markerPath, "utf8") !== STATE_ROOT_MARKER_CONTENT
     ) {
       throw new AuldricMarketingStateRootInvalidError({});
@@ -97,22 +136,25 @@ function prepareStateRoot(config: ServerConfig.ServerConfig["Service"]): string 
 }
 
 const mapRootCause = (cause: unknown): AuldricMarketingStateRootError =>
-  Schema.is(AuldricMarketingStateRootInvalidError)(cause)
+  isAuldricMarketingStateRootInvalidError(cause)
     ? cause
     : new AuldricMarketingStateRootUnavailableError({ cause });
 
 export const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const fallbackPath = NodePath.resolve(config.baseDir, "auldric-marketing-disabled");
-  const prepared = yield* Effect.try({
-    try: () => prepareStateRoot(config),
+  const requested = yield* Effect.try({
+    try: () => requestedStateRoot(config),
     catch: mapRootCause,
   }).pipe(Effect.result);
   return AuldricMarketingStateRoot.of({
-    requestedPath: Result.isSuccess(prepared) ? prepared.success : fallbackPath,
-    resolve: Result.isSuccess(prepared)
-      ? Effect.succeed(prepared.success)
-      : Effect.fail(prepared.failure),
+    requestedPath: Result.isSuccess(requested) ? requested.success : fallbackPath,
+    resolve: Result.isSuccess(requested)
+      ? Effect.try({
+          try: () => prepareStateRoot(config, requested.success),
+          catch: mapRootCause,
+        })
+      : Effect.fail(requested.failure),
   });
 });
 

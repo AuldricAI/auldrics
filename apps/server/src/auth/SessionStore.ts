@@ -44,7 +44,6 @@ export interface IssuedSession {
   readonly expiresAt: DateTime.DateTime;
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   readonly proofKeyThumbprint?: string;
-  readonly verifiedActor?: EnvironmentVerifiedActor;
 }
 
 export interface VerifiedSession {
@@ -56,7 +55,6 @@ export interface VerifiedSession {
   readonly subject: string;
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   readonly proofKeyThumbprint?: string;
-  readonly verifiedActor?: EnvironmentVerifiedActor;
 }
 
 export type SessionCredentialChange =
@@ -660,23 +658,40 @@ export const make = Effect.gen(function* () {
         isConnectCloudUserSessionSubject(input.subject)
           ? input.subject
           : undefined;
-      const verifiedActor = privateActorCarrier
-        ? (yield* actorProvenance
-            .bindSession({
-              sessionId,
-              signedCarrier: privateActorCarrier,
-              createNativeSession,
-              rollbackNativeSession: authSessions
-                .revoke({
-                  sessionId,
-                  revokedAt: issuedAt,
-                })
-                .pipe(Effect.ignore),
-            })
-            .pipe(
-              Effect.mapError((cause) => new SessionCredentialIssueError({ sessionId, cause })),
-            )).actor
-        : (yield* createNativeSession, undefined);
+      if (privateActorCarrier) {
+        const actorlessFallback = yield* actorProvenance
+          .bindSession({
+            sessionId,
+            signedCarrier: privateActorCarrier,
+            createNativeSession,
+            rollbackNativeSession: authSessions
+              .revoke({
+                sessionId,
+                revokedAt: issuedAt,
+              })
+              .pipe(Effect.ignore),
+          })
+          .pipe(
+            Effect.as(Option.none<IssuedSession>()),
+            Effect.catchIf(AuldricConnectActorProvenance.isActorProvenanceError, (cause) =>
+              Effect.logWarning(
+                "Marketing actor binding failed; issuing a fresh native session without Marketing authority.",
+                { sessionId, cause },
+              ).pipe(
+                Effect.andThen(
+                  issue({
+                    ...input,
+                    subject: LEGACY_CONNECT_SESSION_SUBJECT,
+                  }),
+                ),
+                Effect.map(Option.some),
+              ),
+            ),
+          );
+        if (Option.isSome(actorlessFallback)) return actorlessFallback.value;
+      } else {
+        yield* createNativeSession;
+      }
       yield* emitUpsert(
         toAuthClientSession({
           sessionId,
@@ -699,7 +714,6 @@ export const make = Effect.gen(function* () {
         expiresAt: expiresAt,
         scopes: claims.scopes,
         ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
-        ...(verifiedActor ? { verifiedActor } : {}),
       } satisfies IssuedSession;
     },
   );
@@ -753,14 +767,6 @@ export const make = Effect.gen(function* () {
         });
       }
 
-      const verifiedActorOption =
-        claims.method === "dpop-access-token" &&
-        claims.jkt &&
-        row.value.method === "dpop-access-token"
-          ? yield* resolveActorOrNone(claims.sid)
-          : Option.none<EnvironmentVerifiedActor>();
-      const verifiedActor = Option.getOrUndefined(verifiedActorOption);
-
       return {
         sessionId: claims.sid,
         token,
@@ -770,7 +776,6 @@ export const make = Effect.gen(function* () {
         subject: claims.sub,
         scopes: claims.scopes,
         ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
-        ...(verifiedActor ? { verifiedActor } : {}),
       } satisfies VerifiedSession;
     },
   );
@@ -868,12 +873,6 @@ export const make = Effect.gen(function* () {
       });
     }
 
-    const verifiedActorOption =
-      row.value.method === "dpop-access-token"
-        ? yield* resolveActorOrNone(row.value.sessionId)
-        : Option.none<EnvironmentVerifiedActor>();
-    const verifiedActor = Option.getOrUndefined(verifiedActorOption);
-
     return {
       sessionId: row.value.sessionId,
       token,
@@ -882,7 +881,6 @@ export const make = Effect.gen(function* () {
       expiresAt: row.value.expiresAt,
       subject: row.value.subject,
       scopes: row.value.scopes,
-      ...(verifiedActor ? { verifiedActor } : {}),
     } satisfies VerifiedSession;
   });
 

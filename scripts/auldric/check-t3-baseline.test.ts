@@ -14,7 +14,9 @@ import {
 } from "./check-t3-baseline.ts";
 
 const generatedLockfileVerification =
-  "pnpm --filter=@auldric/public... --filter=@auldric/marketing-domain... --filter=t3... install --frozen-lockfile --offline && pnpm --filter @auldric/public --filter @auldric/marketing-domain test && pnpm --dir apps/server test src/auth/AuldricMarketingAuthorization.test.ts";
+  "pnpm --filter=@auldric/public... --filter=@auldric/marketing-domain... --filter=@t3tools/scripts... --filter=@t3tools/web... --filter=@t3tools/mobile... --filter=t3... --filter=t3code-relay... --filter=@t3tools/shared... --filter=@t3tools/contracts... install --frozen-lockfile --offline && pnpm --filter @auldric/public --filter @auldric/marketing-domain test && pnpm --dir apps/server test src/auth/AuldricMarketingAuthorization.test.ts";
+const relayTrustVerification =
+  "pnpm --dir packages/contracts test src/relay.test.ts && pnpm --dir packages/contracts typecheck && pnpm --dir infra/relay test src/http/Api.test.ts && pnpm --dir infra/relay typecheck && pnpm --dir apps/server test src/cloud/AuldricRelayTrustAnchor.test.ts src/cloud/http.test.ts src/cloud/CliState.test.ts && pnpm --dir apps/server test src/server.test.ts -t 'relay config|cloud mint|cloud health|T3 Connect|cloud link state|unlinks local cloud' && pnpm --dir apps/server typecheck && pnpm --dir apps/web test src/cloud/linkEnvironment.test.ts && pnpm --dir apps/mobile test src/features/cloud/linkEnvironment.test.ts";
 
 function git(root: string, ...args: ReadonlyArray<string>): string {
   return NodeChildProcess.execFileSync("git", ["-C", root, ...args], {
@@ -484,7 +486,13 @@ it("executes generated distribution verification as closed pnpm argv without a s
           args: [
             "--filter=@auldric/public...",
             "--filter=@auldric/marketing-domain...",
+            "--filter=@t3tools/scripts...",
+            "--filter=@t3tools/web...",
+            "--filter=@t3tools/mobile...",
             "--filter=t3...",
+            "--filter=t3code-relay...",
+            "--filter=@t3tools/shared...",
+            "--filter=@t3tools/contracts...",
             "install",
             "--frozen-lockfile",
             "--offline",
@@ -779,6 +787,140 @@ it("executes every declared shared-core test as closed pnpm argv", () => {
         cwd: root,
       })),
     );
+  } finally {
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("executes relay trust verification as closed pnpm argv", () => {
+  const { root, baseline } = createRepository();
+  try {
+    writeGovernance(root, baseline);
+    write(
+      root,
+      ".auldric/shared-core-allowlist.json",
+      `${JSON.stringify(
+        {
+          schemaVersion: 1,
+          entries: [
+            {
+              path: "apps/server/src/cloud/AuldricRelayTrustAnchor.ts",
+              owner: "#6",
+              reason: "Independently anchored relay trust fixture",
+              contentSha256: "0".repeat(64),
+              expiresOn: "2026-09-10",
+              upstream: {
+                status: "pending",
+                blocking: true,
+                proposal: "Await explicit user permission before opening the upstream proposal.",
+              },
+              test: relayTrustVerification,
+            },
+          ],
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    const invocations: Array<{ readonly step: DeclaredCommandStep; readonly cwd: string }> = [];
+
+    runDeclaredBaselineTests({
+      repoRoot: root,
+      now: new Date("2026-08-10T12:00:00Z"),
+      runCommand: (step, cwd) => {
+        invocations.push({ step, cwd });
+        return { status: 0 };
+      },
+    });
+
+    assert.deepEqual(invocations, [
+      {
+        step: {
+          command: "pnpm",
+          args: ["--dir", "packages/contracts", "test", "src/relay.test.ts"],
+          shell: false,
+        },
+        cwd: root,
+      },
+      {
+        step: {
+          command: "pnpm",
+          args: ["--dir", "packages/contracts", "typecheck"],
+          shell: false,
+        },
+        cwd: root,
+      },
+      {
+        step: {
+          command: "pnpm",
+          args: ["--dir", "infra/relay", "test", "src/http/Api.test.ts"],
+          shell: false,
+        },
+        cwd: root,
+      },
+      {
+        step: {
+          command: "pnpm",
+          args: ["--dir", "infra/relay", "typecheck"],
+          shell: false,
+        },
+        cwd: root,
+      },
+      {
+        step: {
+          command: "pnpm",
+          args: [
+            "--dir",
+            "apps/server",
+            "test",
+            "src/cloud/AuldricRelayTrustAnchor.test.ts",
+            "src/cloud/http.test.ts",
+            "src/cloud/CliState.test.ts",
+          ],
+          shell: false,
+        },
+        cwd: root,
+      },
+      {
+        step: {
+          command: "pnpm",
+          args: [
+            "--dir",
+            "apps/server",
+            "test",
+            "src/server.test.ts",
+            "-t",
+            "relay config|cloud mint|cloud health|T3 Connect|cloud link state|unlinks local cloud",
+          ],
+          shell: false,
+        },
+        cwd: root,
+      },
+      {
+        step: {
+          command: "pnpm",
+          args: ["--dir", "apps/server", "typecheck"],
+          shell: false,
+        },
+        cwd: root,
+      },
+      {
+        step: {
+          command: "pnpm",
+          args: ["--dir", "apps/web", "test", "src/cloud/linkEnvironment.test.ts"],
+          shell: false,
+        },
+        cwd: root,
+      },
+      {
+        step: {
+          command: "pnpm",
+          args: ["--dir", "apps/mobile", "test", "src/features/cloud/linkEnvironment.test.ts"],
+          shell: false,
+        },
+        cwd: root,
+      },
+    ]);
   } finally {
     NodeFS.rmSync(root, { recursive: true, force: true });
   }

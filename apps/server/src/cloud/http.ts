@@ -2,7 +2,6 @@ import * as NodeCrypto from "node:crypto";
 import {
   AuthRelayReadScope,
   AuthRelayWriteScope,
-  AuthStandardClientScopes,
   EnvironmentCloudEndpointUnavailableError,
   EnvironmentCloudLinkStateResult,
   EnvironmentCloudRelayConfigResult,
@@ -56,7 +55,15 @@ import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstab
 import * as HttpApiBuilder from "effect/unstable/httpapi/HttpApiBuilder";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import {
+  decodeAuldricConnectLinkEpoch,
+  encodeAuldricConnectLinkEpoch,
+  makeAuldricConnectLinkEpoch,
+  matchesAuldricConnectLinkEpoch,
+  normalizeAuldricConnectNativeLinkMaterial,
+} from "../auth/AuldricConnectLinkState.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { CONNECT_ACTOR_SUBJECT_SIGNING_SECRET_NAME } from "../auth/utils.ts";
 import { requireEnvironmentScope } from "../auth/http.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -70,12 +77,14 @@ import {
   CLOUD_ENDPOINT_RUNTIME_CONFIG,
   CLOUD_LINKED_USER_ID,
   CLOUD_MINT_PUBLIC_KEY,
+  AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET,
   encodeEndpointRuntimeConfigJson,
   PUBLISH_AGENT_ACTIVITY_SECRET,
   RELAY_ENVIRONMENT_CREDENTIAL_SECRET,
   RELAY_ISSUER_SECRET,
   RELAY_URL_SECRET,
 } from "./config.ts";
+import * as AuldricRelayTrustAnchor from "./AuldricRelayTrustAnchor.ts";
 import { relayUrlConfig } from "./publicConfig.ts";
 import {
   readCliDesiredCloudLink,
@@ -86,10 +95,12 @@ import * as CliTokenManager from "./CliTokenManager.ts";
 import { getOrCreateEnvironmentKeyPairFromSecretStore } from "./environmentKeys.ts";
 import { traceRelayRequest } from "./traceRelayRequest.ts";
 
-const CLOUD_MINT_NONCE_PREFIX = "cloud-mint-nonce-";
-const CLOUD_MINT_JTI_PREFIX = "cloud-mint-jti-";
-const CLOUD_HEALTH_NONCE_PREFIX = "cloud-health-nonce-";
-const CLOUD_HEALTH_JTI_PREFIX = "cloud-health-jti-";
+const CLOUD_REPLAY_SECRET_PREFIX = {
+  "mint-nonce": "cloud-mint-nonce-sha256-",
+  "mint-jti": "cloud-mint-jti-sha256-",
+  "health-nonce": "cloud-health-nonce-sha256-",
+  "health-jti": "cloud-health-jti-sha256-",
+} as const;
 const CLOUD_PROOF_MAX_LIFETIME_SECONDS = 5 * 60;
 const CLOUD_PROOF_CLOCK_SKEW_SECONDS = 60;
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "::1", "localhost"]);
@@ -128,6 +139,20 @@ function bytesToString(bytes: Uint8Array): string {
 
 function stringToBytes(value: string): Uint8Array {
   return new TextEncoder().encode(value);
+}
+
+export function cloudReplaySecretName(
+  kind: keyof typeof CLOUD_REPLAY_SECRET_PREFIX,
+  signedValue: string,
+): string {
+  const digest = NodeCrypto.createHash("sha256")
+    .update("t3-connect-replay-guard:v1", "utf8")
+    .update("\0", "utf8")
+    .update(kind, "utf8")
+    .update("\0", "utf8")
+    .update(signedValue, "utf8")
+    .digest("hex");
+  return `${CLOUD_REPLAY_SECRET_PREFIX[kind]}${digest}`;
 }
 
 export function consumeCloudReplayGuards(input: {
@@ -207,10 +232,20 @@ function validateRelayConfigPayload(
       }),
     );
   }
-  if (payload.cloudUserId.trim().length === 0) {
+  if (
+    payload.cloudUserId.trim().length === 0 ||
+    payload.cloudUserId.trim() !== payload.cloudUserId
+  ) {
     return Effect.fail(
       new EnvironmentHttpBadRequestError({
         message: "Cloud user id is required.",
+      }),
+    );
+  }
+  if (payload.environmentCredential.trim() !== payload.environmentCredential) {
+    return Effect.fail(
+      new EnvironmentHttpBadRequestError({
+        message: "Relay environment credential must be canonical.",
       }),
     );
   }
@@ -455,11 +490,22 @@ const applyCloudRelayConfig = Effect.fn("environment.cloud.applyRelayConfig")(fu
   payload: RelayEnvironmentConfigRequest,
 ) {
   yield* validateRelayConfigPayload(payload);
+  yield* validateCloudMintPublicKey(payload.cloudMintPublicKey);
+  const relayTrustAnchor = yield* AuldricRelayTrustAnchor.AuldricRelayTrustAnchor;
+  const trustedLink = yield* relayTrustAnchor.resolve(payload).pipe(
+    Effect.matchEffect({
+      onFailure: (cause) =>
+        Effect.logWarning(
+          "Relay trust metadata is unavailable; preserving native Connect without Marketing authority.",
+          { cause },
+        ).pipe(Effect.as(Option.none())),
+      onSuccess: (link) => Effect.succeed(Option.some(link)),
+    }),
+  );
   yield* validateLinkedCloudUser({
     secrets: dependencies.secrets,
     cloudUserId: payload.cloudUserId,
   });
-  yield* validateCloudMintPublicKey(payload.cloudMintPublicKey);
   const endpointRuntimeStatus = yield* dependencies.endpointRuntime.applyConfig(
     payload.endpointRuntime,
   );
@@ -472,17 +518,74 @@ const applyCloudRelayConfig = Effect.fn("environment.cloud.applyRelayConfig")(fu
     });
   }
 
-  yield* dependencies.secrets.set(RELAY_URL_SECRET, stringToBytes(payload.relayUrl));
-  yield* dependencies.secrets.set(
-    RELAY_ISSUER_SECRET,
-    stringToBytes(payload.relayIssuer ?? payload.relayUrl),
+  const relayIssuer = payload.relayIssuer ?? payload.relayUrl;
+  const [
+    currentRelayUrl,
+    currentRelayIssuer,
+    currentCloudUserId,
+    currentCredential,
+    currentMintKey,
+    currentEpoch,
+    currentSigningSecret,
+  ] = yield* Effect.all(
+    [
+      dependencies.secrets.get(RELAY_URL_SECRET),
+      dependencies.secrets.get(RELAY_ISSUER_SECRET),
+      dependencies.secrets.get(CLOUD_LINKED_USER_ID),
+      dependencies.secrets.get(RELAY_ENVIRONMENT_CREDENTIAL_SECRET),
+      dependencies.secrets.get(CLOUD_MINT_PUBLIC_KEY),
+      dependencies.secrets.get(AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET),
+      dependencies.secrets.get(CONNECT_ACTOR_SUBJECT_SIGNING_SECRET_NAME),
+    ],
+    { concurrency: 7 },
   );
-  yield* dependencies.secrets.set(CLOUD_LINKED_USER_ID, stringToBytes(payload.cloudUserId));
-  yield* dependencies.secrets.set(
-    RELAY_ENVIRONMENT_CREDENTIAL_SECRET,
-    stringToBytes(payload.environmentCredential),
-  );
-  yield* dependencies.secrets.set(CLOUD_MINT_PUBLIC_KEY, stringToBytes(payload.cloudMintPublicKey));
+  const decoder = new TextDecoder();
+  const currentMaterial =
+    Option.isSome(currentRelayUrl) &&
+    Option.isSome(currentRelayIssuer) &&
+    Option.isSome(currentCloudUserId) &&
+    Option.isSome(currentCredential) &&
+    Option.isSome(currentMintKey)
+      ? normalizeAuldricConnectNativeLinkMaterial({
+          relayUrl: decoder.decode(currentRelayUrl.value),
+          relayIssuer: decoder.decode(currentRelayIssuer.value),
+          cloudUserId: decoder.decode(currentCloudUserId.value),
+          environmentCredential: decoder.decode(currentCredential.value),
+          cloudMintPublicKey: decoder.decode(currentMintKey.value),
+        })
+      : null;
+  const requestedMaterial = normalizeAuldricConnectNativeLinkMaterial({
+    relayUrl: payload.relayUrl,
+    relayIssuer,
+    cloudUserId: payload.cloudUserId,
+    environmentCredential: payload.environmentCredential,
+    cloudMintPublicKey: payload.cloudMintPublicKey,
+  });
+  const nativeLinkIsUnchanged =
+    currentMaterial !== null &&
+    requestedMaterial !== null &&
+    currentMaterial.relayUrl === requestedMaterial.relayUrl &&
+    currentMaterial.relayIssuer === requestedMaterial.relayIssuer &&
+    currentMaterial.cloudUserId === requestedMaterial.cloudUserId &&
+    currentMaterial.environmentCredential === requestedMaterial.environmentCredential &&
+    currentMaterial.cloudMintPublicKey === requestedMaterial.cloudMintPublicKey;
+  const marketingLinkMaterialIsUnchanged = Option.match(trustedLink, {
+    onNone: () => Option.isNone(currentEpoch) && Option.isNone(currentSigningSecret),
+    onSome: (link) =>
+      Option.isSome(currentSigningSecret) &&
+      currentSigningSecret.value.length === 32 &&
+      Option.match(currentEpoch, {
+        onNone: () => false,
+        onSome: (encoded) => {
+          const epoch = decodeAuldricConnectLinkEpoch(encoded);
+          return epoch !== null && matchesAuldricConnectLinkEpoch(epoch, link);
+        },
+      }),
+  });
+  const marketingLinkIsUnchanged =
+    marketingLinkMaterialIsUnchanged &&
+    (Option.isNone(trustedLink) ||
+      (yield* dependencies.environmentAuth.hasHealthyVerifiedActorCloudLink));
   if (payload.endpointRuntime) {
     const endpointRuntimeJson = yield* encodeEndpointRuntimeConfigJson(payload.endpointRuntime);
     yield* dependencies.secrets.set(
@@ -492,10 +595,61 @@ const applyCloudRelayConfig = Effect.fn("environment.cloud.applyRelayConfig")(fu
   } else {
     yield* dependencies.secrets.remove(CLOUD_ENDPOINT_RUNTIME_CONFIG);
   }
-  yield* dependencies.environmentAuth.establishVerifiedActorCloudLink({
-    issuer: normalizeRelayIssuer(payload.relayIssuer ?? payload.relayUrl),
-    subject: payload.cloudUserId,
-  });
+  if (nativeLinkIsUnchanged && marketingLinkIsUnchanged) {
+    return { ok, endpointRuntimeStatus } satisfies EnvironmentCloudRelayConfigResult;
+  }
+
+  yield* dependencies.environmentAuth.invalidateVerifiedActorCloudLink;
+
+  yield* dependencies.secrets.set(RELAY_URL_SECRET, stringToBytes(payload.relayUrl));
+  yield* dependencies.secrets.set(RELAY_ISSUER_SECRET, stringToBytes(relayIssuer));
+  yield* dependencies.secrets.set(CLOUD_LINKED_USER_ID, stringToBytes(payload.cloudUserId));
+  yield* dependencies.secrets.set(
+    RELAY_ENVIRONMENT_CREDENTIAL_SECRET,
+    stringToBytes(payload.environmentCredential),
+  );
+  yield* dependencies.secrets.set(CLOUD_MINT_PUBLIC_KEY, stringToBytes(payload.cloudMintPublicKey));
+  if (Option.isSome(trustedLink)) {
+    yield* Effect.gen(function* () {
+      const generation = yield* Crypto.Crypto.pipe(
+        Effect.flatMap((crypto) => crypto.randomUUIDv4),
+        Effect.mapError(
+          (cause) =>
+            new EnvironmentAuth.ServerAuthActorProvenanceError({
+              cause,
+            }),
+        ),
+      );
+      const epoch = makeAuldricConnectLinkEpoch(generation, trustedLink.value);
+      if (epoch === null) {
+        return yield* new EnvironmentHttpInternalServerError({
+          message: "Could not create the Marketing Connect link epoch.",
+        });
+      }
+      yield* dependencies.secrets.set(
+        AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET,
+        encodeAuldricConnectLinkEpoch(epoch),
+      );
+      yield* dependencies.environmentAuth.establishVerifiedActorCloudLink;
+    }).pipe(
+      Effect.catch((cause) =>
+        Effect.all(
+          [
+            dependencies.secrets.remove(CONNECT_ACTOR_SUBJECT_SIGNING_SECRET_NAME),
+            dependencies.secrets.remove(AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET),
+          ],
+          { concurrency: 2, discard: true },
+        ).pipe(
+          Effect.andThen(
+            Effect.logWarning(
+              "Marketing actor sidecar setup failed; preserving native Connect actorlessly.",
+              { cause },
+            ),
+          ),
+        ),
+      ),
+    );
+  }
   return { ok, endpointRuntimeStatus } satisfies EnvironmentCloudRelayConfigResult;
 });
 
@@ -803,7 +957,7 @@ const cloudUnlinkHandler = Effect.fn("environment.cloud.unlink")(
         dependencies.secrets.remove(CLOUD_ENDPOINT_RUNTIME_CONFIG),
         dependencies.secrets.remove(PUBLISH_AGENT_ACTIVITY_SECRET),
       ],
-      { concurrency: 7 },
+      { concurrency: 8 },
     );
     yield* setCliDesiredCloudLink(false);
     return { ok: true, endpointRuntimeStatus } satisfies EnvironmentCloudRelayConfigResult;
@@ -888,8 +1042,8 @@ const cloudEnvironmentHealthHandler = Effect.fn("environment.cloud.health")(
     }
     const proof = proofOption.value;
 
-    const jtiSecretName = `${CLOUD_HEALTH_JTI_PREFIX}${proof.jti}`;
-    const nonceSecretName = `${CLOUD_HEALTH_NONCE_PREFIX}${proof.nonce}`;
+    const jtiSecretName = cloudReplaySecretName("health-jti", proof.jti);
+    const nonceSecretName = cloudReplaySecretName("health-nonce", proof.nonce);
     const consumedReplayGuards = yield* consumeCloudReplayGuards({
       secrets: dependencies.secrets,
       names: [jtiSecretName, nonceSecretName],
@@ -1007,8 +1161,8 @@ const cloudMintCredentialHandler = Effect.fn("environment.cloud.mintCredential")
     }
     const proof = proofOption.value;
 
-    const jtiSecretName = `${CLOUD_MINT_JTI_PREFIX}${proof.jti}`;
-    const nonceSecretName = `${CLOUD_MINT_NONCE_PREFIX}${proof.nonce}`;
+    const jtiSecretName = cloudReplaySecretName("mint-jti", proof.jti);
+    const nonceSecretName = cloudReplaySecretName("mint-nonce", proof.nonce);
     const consumedReplayGuards = yield* consumeCloudReplayGuards({
       secrets: dependencies.secrets,
       names: [jtiSecretName, nonceSecretName],
