@@ -168,25 +168,34 @@ planning, or Dev handoff.
 
 ## Dormant workflow catalog core
 
-The issue #19 static core is available through the `workflow-catalog`, `workflow-artifact`, and
-`workflow-registry` subpaths. It re-authors the audited Marketing Strategy and GTM definitions as
-two versioned six-stage workflows, 12 parent artifacts, 71 required/optional child artifacts, and
-the seven registered artifact families. Every child binds one exact field contract, source floor,
-schema, renderer, parent, and order. Parent payloads must retain the complete required and optional
-membership; a missing required child can never report a complete rollup.
+The issue #19 static core is available through the `workflow-catalog`, `workflow-value`, and
+`workflow-artifact` subpaths. It re-authors the audited Marketing Strategy and GTM definitions as
+two versioned six-stage workflows, 12 parent artifacts, an authenticated 71-row child manifest,
+and seven versioned family and renderer registrations. Every child binds one exact typed field
+profile, extension bound, source floor, schema, renderer, parent, and order. Parent payloads retain
+the complete required and optional membership; a missing required child cannot report a complete
+rollup.
 
-Artifact revisions save the exact workflow/stage/artifact/schema/renderer/rule snapshot needed for
-historical projection. Payload validation rejects unknown fields, wrong field types, unqualified
-claims, phantom lineage, changed active snapshots, and inexact rollups. Registered view handlers
-project data into family-specific view models; they do not infer a renderer from a filename,
-workflow name, or arbitrary payload shape.
+Artifact revisions carry the exact registered workflow, stage, artifact, family, renderer, and
+stage-decision rule snapshot needed to reproduce a historical projection. Payload validation
+rejects unknown fields, flat scalar substitutions, unregistered enum values, unqualified claims,
+duplicate evidence or assumption references, fabricated snapshots, phantom lineage, and inexact
+rollups. Content readiness, evidence freshness, and review acceptance remain separate axes. Only
+the versioned stage-decision projection composes them.
 
-This core is intentionally not activated or server-served yet. The registry extension requires
-injected source-coverage, review-signal, and child-rollup verifiers and provides no permissive
-defaults: issue #9 must prove source/evidence coverage, issue #11 must prove accepted review
-signals, and the #19 server composition must resolve every rollup target to the matching current
-child revision in the physical organization database. Issue #18 still owns the Marketing-only
-workflow kernel and Day 0 route activation. Until those prerequisites compose the handlers behind
-explicit Marketing selection, these definitions are a tested dormant domain catalog, not a
-shipped workflow claim or a reason to change T3 runtime, provider, session, transport, or Dev
-behavior.
+This core is intentionally not activated, registered with the canonical store, or server-served.
+It exports no canonical schema handler, database-verifier implementation, transaction capability,
+capability constructor, or permissive fallback. The `workflow-transaction` subpath prepares a typed
+request and a generic adapter signature for a future internal canonical-store extension. Its
+resolved-source and resolved-child types have no fabricated state fields: integration must bind
+them to #9's exact source observation and the store's exact current-head/#11 review read. The
+contract states that mutable checks must run in the same `BEGIN IMMEDIATE` as the canonical write;
+it does not provide that guarantee itself.
+
+Issue #9 must resolve the exact current source revisions, kinds, access, import/index, freshness,
+and coverage facts. Issue #11 must resolve accepted review revisions. A separately reviewed
+canonical-store extension must resolve current child heads and bind those checks to its private
+transaction capability. Issue #18 still owns Marketing-only workflow-kernel and Day 0 route
+activation. Until those dependencies compose behind explicit Marketing selection, these are
+tested dormant data contracts, not a shipped workflow claim or a reason to change T3 runtime,
+provider, session, transport, or Dev behavior.

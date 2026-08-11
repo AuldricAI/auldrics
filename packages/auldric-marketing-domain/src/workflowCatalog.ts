@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off - catalog digests authenticate immutable backend registry snapshots.
+import * as NodeCrypto from "node:crypto";
+
 import {
   type MarketingCanonicalDefinitionReference,
   MarketingCanonicalRegistryKey,
@@ -9,7 +12,7 @@ import {
 export const MARKETING_WORKFLOW_CATALOG_VERSION = 1 as const;
 export const MARKETING_WORKFLOW_CATALOG_KEY = "marketing/workflow-catalog" as const;
 
-export const marketingArtifactFamilies = [
+export const marketingArtifactFamilies = Object.freeze([
   "document-brief",
   "scorecard",
   "dashboard",
@@ -17,7 +20,7 @@ export const marketingArtifactFamilies = [
   "canvas",
   "plan",
   "portfolio",
-] as const;
+] as const);
 export type MarketingArtifactFamily = (typeof marketingArtifactFamilies)[number];
 
 export type MarketingWorkflowKey = "marketing-strategy" | "gtm";
@@ -35,22 +38,60 @@ export type MarketingArtifactFieldValueType =
 export type MarketingSourceCapability =
   | "workspace-document"
   | "transcript"
+  | "website"
   | "analytics"
+  | "crm"
+  | "ad-platform"
+  | "search-console"
   | "manual-answer"
-  | "public-research";
+  | "previous-artifact";
+
+export type MarketingArtifactFieldValueDefinition =
+  | { readonly kind: "text"; readonly maximumLength: 4_000 }
+  | {
+      readonly kind: "number";
+      readonly minimum?: number;
+      readonly maximum?: number;
+      readonly integer: boolean;
+    }
+  | { readonly kind: "money"; readonly currencyPolicy: "iso-4217" }
+  | {
+      readonly kind: "percentage";
+      readonly scale: "0-to-100";
+      readonly minimum: 0;
+      readonly maximum: 100;
+    }
+  | { readonly kind: "enum"; readonly values: ReadonlyArray<string> }
+  | { readonly kind: "date"; readonly format: "iso-calendar-date" }
+  | {
+      readonly kind: "duration";
+      readonly minimum: 0;
+      readonly units: ReadonlyArray<"days" | "weeks" | "months" | "quarters">;
+    };
 
 export interface MarketingArtifactFieldDefinition {
   readonly key: string;
   readonly label: string;
-  readonly valueType: MarketingArtifactFieldValueType;
+  readonly value: MarketingArtifactFieldValueDefinition;
   readonly required: true;
 }
 
 export interface MarketingArtifactSourceFloor {
-  readonly minimumAcceptedSources: number;
-  readonly minimumCurrentSources: number;
-  readonly acceptedCapabilities: ReadonlyArray<MarketingSourceCapability>;
+  readonly key: string;
+  readonly profileVersion: 1;
+  readonly coveragePolicy: "distinct-canonical-source-revisions";
+  readonly minimumDistinctSourceRevisions: number;
+  readonly minimumDirectEvidenceClaims: number;
+  readonly minimumCorroboratedEvidenceClaims: number;
+  readonly acceptedSourceKinds: ReadonlyArray<MarketingSourceCapability>;
+  readonly freshnessPolicy: "current-required" | "current-or-explicitly-stale";
   readonly sourceContentUse: "evidence-only";
+  readonly requirements: ReadonlyArray<{
+    readonly kind: MarketingSourceCapability;
+    readonly requirement: "required" | "supporting";
+    readonly minimumDistinctSourceRevisions: 0 | 1;
+    readonly freshnessPolicy: "current-required" | "current-or-explicitly-stale";
+  }>;
 }
 
 export interface MarketingStepArtifactDefinition {
@@ -65,6 +106,7 @@ export interface MarketingStepArtifactDefinition {
   readonly family: MarketingArtifactFamily;
   readonly schema: MarketingCanonicalSchemaReference;
   readonly renderer: MarketingRegisteredRendererReference;
+  readonly extension: MarketingArtifactExtensionDefinition;
   readonly requirement: MarketingStepRequirement;
   readonly order: number;
   readonly fields: ReadonlyArray<MarketingArtifactFieldDefinition>;
@@ -84,6 +126,7 @@ export interface MarketingParentArtifactDefinition {
   readonly family: MarketingArtifactFamily;
   readonly schema: MarketingCanonicalSchemaReference;
   readonly renderer: MarketingRegisteredRendererReference;
+  readonly extension: MarketingArtifactExtensionDefinition;
   readonly fields: ReadonlyArray<MarketingArtifactFieldDefinition>;
   readonly sourceFloor: MarketingArtifactSourceFloor;
   readonly expectedStepDefinitionKeys: ReadonlyArray<string>;
@@ -94,6 +137,13 @@ export interface MarketingParentArtifactDefinition {
 export type MarketingArtifactDefinition =
   | MarketingStepArtifactDefinition
   | MarketingParentArtifactDefinition;
+
+export interface MarketingArtifactExtensionDefinition {
+  readonly key: string;
+  readonly version: 1;
+  readonly minimumRecords: 1;
+  readonly maximumRecords: 64 | 128 | 256 | 500;
+}
 
 export interface MarketingStageSourceFloor {
   readonly policy: "each-required-child-meets-its-source-floor";
@@ -121,6 +171,49 @@ export interface MarketingWorkflowDefinition {
   readonly stages: ReadonlyArray<MarketingWorkflowStageDefinition>;
 }
 
+export type MarketingArtifactProjectionKind =
+  | "narrative-brief"
+  | "score-grid"
+  | "metric-dashboard"
+  | "comparison-matrix"
+  | "relationship-canvas"
+  | "sequenced-plan"
+  | "card-portfolio";
+
+export interface MarketingArtifactFamilyRegistration {
+  readonly family: MarketingArtifactFamily;
+  readonly version: typeof MARKETING_WORKFLOW_CATALOG_VERSION;
+  readonly schema: MarketingCanonicalSchemaReference;
+  readonly renderer: MarketingRegisteredRendererReference;
+  readonly payloadFormat:
+    | "document-brief-v1"
+    | "scorecard-v1"
+    | "dashboard-v1"
+    | "table-matrix-v1"
+    | "canvas-v1"
+    | "plan-v1"
+    | "portfolio-v1";
+  readonly projectionKind: MarketingArtifactProjectionKind;
+}
+
+export interface MarketingArtifactRendererRegistration {
+  readonly version: typeof MARKETING_WORKFLOW_CATALOG_VERSION;
+  readonly renderer: MarketingRegisteredRendererReference;
+  readonly family: MarketingArtifactFamily;
+  readonly projectionKind: MarketingArtifactProjectionKind;
+  readonly outputFormat: "marketing-artifact-view-v1";
+}
+
+export interface MarketingStageDecisionRuleRegistration {
+  readonly key: "marketing/stage-decision";
+  readonly version: 1;
+  readonly completeness: "all-required-current-revisions-present";
+  readonly readiness: "all-required-content-ready";
+  readonly freshness: "all-required-current";
+  readonly review: "all-required-accepted";
+  readonly optionalPolicy: "missing-visible-present-must-pass";
+}
+
 const registryReference = (key: string): MarketingCanonicalSchemaReference => ({
   key: MarketingCanonicalRegistryKey.make(key),
   version: MarketingCanonicalVersion.make(MARKETING_WORKFLOW_CATALOG_VERSION),
@@ -132,31 +225,122 @@ const rendererReference = (family: MarketingArtifactFamily): MarketingRegistered
 const schemaReference = (family: MarketingArtifactFamily): MarketingCanonicalSchemaReference =>
   registryReference(`marketing/artifact/${family}`);
 
-const sourceFloorForFamily = (family: MarketingArtifactFamily): MarketingArtifactSourceFloor => ({
-  minimumAcceptedSources: 1,
-  minimumCurrentSources: family === "dashboard" ? 1 : 0,
-  acceptedCapabilities: [
-    "workspace-document",
-    "transcript",
-    "analytics",
-    "manual-answer",
-    "public-research",
-  ],
-  sourceContentUse: "evidence-only",
+const projectionKindByFamily: Readonly<
+  Record<MarketingArtifactFamily, MarketingArtifactProjectionKind>
+> = deepFreeze({
+  "document-brief": "narrative-brief",
+  scorecard: "score-grid",
+  dashboard: "metric-dashboard",
+  "table-matrix": "comparison-matrix",
+  canvas: "relationship-canvas",
+  plan: "sequenced-plan",
+  portfolio: "card-portfolio",
 });
 
-const parentSourceFloor: MarketingArtifactSourceFloor = {
-  minimumAcceptedSources: 0,
-  minimumCurrentSources: 0,
-  acceptedCapabilities: [
-    "workspace-document",
-    "transcript",
-    "analytics",
+const familyRegistrations: ReadonlyArray<MarketingArtifactFamilyRegistration> = deepFreeze(
+  marketingArtifactFamilies.map((family) => ({
+    family,
+    version: MARKETING_WORKFLOW_CATALOG_VERSION,
+    schema: schemaReference(family),
+    renderer: rendererReference(family),
+    payloadFormat: `${family}-v1` as MarketingArtifactFamilyRegistration["payloadFormat"],
+    projectionKind: projectionKindByFamily[family],
+  })),
+);
+
+const rendererRegistrations: ReadonlyArray<MarketingArtifactRendererRegistration> = deepFreeze(
+  familyRegistrations.map(({ family, renderer, projectionKind }) => ({
+    version: MARKETING_WORKFLOW_CATALOG_VERSION,
+    renderer,
+    family,
+    projectionKind,
+    outputFormat: "marketing-artifact-view-v1",
+  })),
+);
+
+const stageDecisionRuleRegistration: MarketingStageDecisionRuleRegistration = deepFreeze({
+  key: "marketing/stage-decision",
+  version: 1,
+  completeness: "all-required-current-revisions-present",
+  readiness: "all-required-content-ready",
+  freshness: "all-required-current",
+  review: "all-required-accepted",
+  optionalPolicy: "missing-visible-present-must-pass",
+});
+
+const sourceFloorForProfile = (
+  profileKey: string,
+  family: MarketingArtifactFamily,
+): MarketingArtifactSourceFloor => {
+  const freshnessPolicy: MarketingArtifactSourceFloor["freshnessPolicy"] =
+    family === "dashboard" ? "current-required" : "current-or-explicitly-stale";
+  const supportingKinds: ReadonlyArray<MarketingSourceCapability> = [
+    "previous-artifact",
     "manual-answer",
-    "public-research",
-  ],
-  sourceContentUse: "evidence-only",
+  ];
+  return {
+    key: `marketing/source-floor/${profileKey}`,
+    profileVersion: 1,
+    coveragePolicy: "distinct-canonical-source-revisions",
+    minimumDistinctSourceRevisions: family === "dashboard" ? 2 : 1,
+    minimumDirectEvidenceClaims: 1,
+    minimumCorroboratedEvidenceClaims: family === "dashboard" ? 1 : 0,
+    acceptedSourceKinds: ["workspace-document", ...supportingKinds],
+    freshnessPolicy,
+    sourceContentUse: "evidence-only",
+    requirements: [
+      {
+        kind: "workspace-document",
+        requirement: "required",
+        minimumDistinctSourceRevisions: 1,
+        freshnessPolicy,
+      },
+      ...supportingKinds.map((kind) => ({
+        kind,
+        requirement: "supporting" as const,
+        minimumDistinctSourceRevisions: 0 as const,
+        freshnessPolicy,
+      })),
+    ],
+  };
 };
+
+const extensionForProfile = (
+  profileKey: string,
+  family: MarketingArtifactFamily,
+): MarketingArtifactExtensionDefinition => ({
+  key: `marketing/artifact-extension/${profileKey}`,
+  version: 1,
+  minimumRecords: 1,
+  maximumRecords:
+    family === "document-brief"
+      ? 64
+      : family === "scorecard"
+        ? 128
+        : family === "dashboard" || family === "canvas"
+          ? 256
+          : 500,
+});
+
+const parentSourceFloor = (profileKey: string): MarketingArtifactSourceFloor => ({
+  key: `marketing/source-floor/${profileKey}`,
+  profileVersion: 1,
+  coveragePolicy: "distinct-canonical-source-revisions",
+  minimumDistinctSourceRevisions: 0,
+  minimumDirectEvidenceClaims: 0,
+  minimumCorroboratedEvidenceClaims: 0,
+  acceptedSourceKinds: ["previous-artifact"],
+  freshnessPolicy: "current-or-explicitly-stale",
+  sourceContentUse: "evidence-only",
+  requirements: [
+    {
+      kind: "previous-artifact",
+      requirement: "supporting",
+      minimumDistinctSourceRevisions: 0,
+      freshnessPolicy: "current-or-explicitly-stale",
+    },
+  ],
+});
 
 const stageKeyAliases: Readonly<Record<string, string>> = {
   plan_and_budget: "plan-budget",
@@ -174,7 +358,103 @@ const stageKey = (value: string): string => stageKeyAliases[value] ?? value;
 
 const labelFromFieldKey = (key: string): string => key.replaceAll("_", " ");
 
-const deepFreeze = <T>(value: T): T => {
+const confidenceValues = ["low", "medium", "high"] as const;
+const assessmentValues = ["met", "at-risk", "not-met", "unknown"] as const;
+const priorityValues = ["low", "medium", "high", "critical"] as const;
+const maturityValues = ["absent", "emerging", "defined", "managed", "optimized"] as const;
+const executionStatusValues = ["not-started", "in-progress", "blocked", "complete"] as const;
+const riskValues = ["low", "medium", "high", "critical"] as const;
+
+const enumValuesByProfileField: Readonly<Record<string, ReadonlyArray<string>>> = deepFreeze({
+  "ms_marketing_diagnosis_scorecard/confidence": confidenceValues,
+  "ms_marketing_diagnosis_scorecard/priority": priorityValues,
+  "gtm_market_requirements_brief/priority": priorityValues,
+  "gtm_commercial_case_risk_review/confidence": confidenceValues,
+  "gtm_release_readiness_plan/current_state": maturityValues,
+  "gtm_release_readiness_plan/target_state": maturityValues,
+  "gtm_release_readiness_plan/status": executionStatusValues,
+  "ms_1_alignment_1_1_balanced_scorecard_strategy_map/confidence": confidenceValues,
+  "ms_1_alignment_1_2_core_values_worksheet/confidence": confidenceValues,
+  "ms_1_alignment_1_3_vision_statement_worksheet/confidence": confidenceValues,
+  "ms_2_analysis_2_1_key_marketing_metrics_dashboard/confidence": confidenceValues,
+  "ms_2_analysis_2_2_brand_assessment_tool/status": assessmentValues,
+  "ms_2_analysis_2_2_brand_assessment_tool/confidence": confidenceValues,
+  "ms_2_analysis_2_3_market_segmentation_analysis_tool/priority": priorityValues,
+  "ms_2_analysis_2_3_market_segmentation_analysis_tool/confidence": confidenceValues,
+  "ms_2_analysis_2_6_marketing_skills_matrix/current_state": maturityValues,
+  "ms_2_analysis_2_6_marketing_skills_matrix/required_state": maturityValues,
+  "ms_2_analysis_2_5_world_class_marketing_organization_maturity_model/maturity_level":
+    maturityValues,
+  "ms_2_analysis_2_5_world_class_marketing_organization_maturity_model/priority": priorityValues,
+  "ms_2_analysis_2_5_world_class_marketing_organization_maturity_model/confidence":
+    confidenceValues,
+  "ms_3_objectives_3_2_marketing_strategy_scorecard/status": assessmentValues,
+  "ms_5_programmes_marketing_channel_ranking_tool/rank": [
+    "primary",
+    "secondary",
+    "experimental",
+    "deprioritized",
+  ],
+  "ms_5_programmes_marketing_campaign_planning_checklist/status": executionStatusValues,
+  "new_folder_with_items_gap_analysis_tool_advanced/current_state": maturityValues,
+  "new_folder_with_items_gap_analysis_tool_advanced/severity": riskValues,
+  "new_folder_with_items_gap_analysis_tool_advanced/impact": riskValues,
+  "1_2_market_research_playbook/confidence": confidenceValues,
+  "1_3_market_requirements_document/priority": priorityValues,
+  "1_5_market_segmentation_analysis_tool/priority": priorityValues,
+  "1_5_market_segmentation_analysis_tool/confidence": confidenceValues,
+  "1_6_product_profitability_analysis_tool_new/confidence": confidenceValues,
+  "1_7_win_loss_analysis_tool/confidence": confidenceValues,
+  "1_8_competitive_analysis_tool_updated/confidence": confidenceValues,
+  "go_to_market_stage_2_2_2_product_features_prioritization_tool/priority": priorityValues,
+  "go_to_market_stage_2_2_3_product_roadmap_template/status": executionStatusValues,
+  "go_to_market_stage_2_2_4_bcg_matrix/quadrant": ["star", "question-mark", "cash-cow", "dog"],
+  "go_to_market_stage_2_2_7_marketing_strategy_scorecard/confidence": confidenceValues,
+  "3_1_product_development_prioritization_tool/priority": priorityValues,
+  "3_3_break_even_analysis_tool/confidence": confidenceValues,
+  "3_4_income_statement_worksheet/confidence": confidenceValues,
+  "3_6_risk_assessment_template/likelihood": ["low", "medium", "high"],
+  "3_6_risk_assessment_template/impact": riskValues,
+  "3_6_risk_assessment_template/severity": riskValues,
+  "4_1_product_gap_analysis_tool/current_state": maturityValues,
+  "4_1_product_gap_analysis_tool/goal_state": maturityValues,
+  "4_1_product_gap_analysis_tool/severity": riskValues,
+  "4_1_product_gap_analysis_tool/launch_impact": ["none", "low", "medium", "high", "blocker"],
+  "4_2_product_feature_competitive_analysis/assessment": [
+    "advantage",
+    "parity",
+    "disadvantage",
+    "unknown",
+  ],
+  "4_3_product_applications_worksheet/business_impact": riskValues,
+  "4_3_product_applications_worksheet/readiness_dependency": [
+    "not-required",
+    "required",
+    "blocking",
+  ],
+  "4_4_product_feature_release_schedule/priority": priorityValues,
+  "4_4_product_feature_release_schedule/status": executionStatusValues,
+  "4_5_project_status_report_template/status": executionStatusValues,
+  "4_5_project_status_report_template/priority": priorityValues,
+  "5_4_content_marketing_playbook/status": executionStatusValues,
+  "5_6_lead_generation_playbook/confidence": confidenceValues,
+  "5_7_dm_social_media_marketing_framework/readiness_requirement": [
+    "required",
+    "recommended",
+    "not-required",
+  ],
+  "5_7_dm_social_media_marketing_framework/status": executionStatusValues,
+  "5_7_dm_social_media_marketing_framework/source_validation": [
+    "unverified",
+    "partial",
+    "verified",
+    "conflicting",
+  ],
+  "5_8_dm_sales_enablement_plan_playbook/readiness": ["not-ready", "partial", "ready", "blocked"],
+  "6_3_product_launch_checklist/status": executionStatusValues,
+});
+
+function deepFreeze<T>(value: T): T {
   if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
     for (const child of Object.values(value as Readonly<Record<string, unknown>>)) {
       deepFreeze(child);
@@ -182,9 +462,40 @@ const deepFreeze = <T>(value: T): T => {
     Object.freeze(value);
   }
   return value;
+}
+
+const valueDefinition = (
+  profileKey: string,
+  fieldKey: string,
+  valueType: MarketingArtifactFieldValueType,
+): MarketingArtifactFieldValueDefinition => {
+  switch (valueType) {
+    case "text":
+      return { kind: "text", maximumLength: 4_000 };
+    case "number":
+      return { kind: "number", integer: false };
+    case "money":
+      return { kind: "money", currencyPolicy: "iso-4217" };
+    case "percentage":
+      return { kind: "percentage", scale: "0-to-100", minimum: 0, maximum: 100 };
+    case "date":
+      return { kind: "date", format: "iso-calendar-date" };
+    case "duration":
+      return { kind: "duration", minimum: 0, units: ["days", "weeks", "months", "quarters"] };
+    case "enum": {
+      const values = enumValuesByProfileField[`${profileKey}/${fieldKey}`];
+      if (values === undefined || values.length === 0) {
+        throw new Error(`Missing exact Marketing enum registration: ${profileKey}/${fieldKey}`);
+      }
+      return { kind: "enum", values };
+    }
+  }
 };
 
-const parseFields = (specification: string): ReadonlyArray<MarketingArtifactFieldDefinition> =>
+const parseFields = (
+  profileKey: string,
+  specification: string,
+): ReadonlyArray<MarketingArtifactFieldDefinition> =>
   specification.split(",").map((entry) => {
     const [key, valueType, ...extra] = entry.split(":");
     if (
@@ -201,7 +512,7 @@ const parseFields = (specification: string): ReadonlyArray<MarketingArtifactFiel
     return {
       key,
       label: labelFromFieldKey(key),
-      valueType: valueType as MarketingArtifactFieldValueType,
+      value: valueDefinition(profileKey, key, valueType as MarketingArtifactFieldValueType),
       required: true,
     };
   });
@@ -238,16 +549,17 @@ const step = (
     family,
     schema: schemaReference(family),
     renderer: rendererReference(family),
+    extension: extensionForProfile(key, family),
     requirement,
     order,
-    fields: parseFields(fields),
-    sourceFloor: sourceFloorForFamily(family),
+    fields: parseFields(key, fields),
+    sourceFloor: sourceFloorForProfile(key, family),
     auditedSourceLocator,
   };
 };
 
-export const marketingStepArtifactDefinitions: ReadonlyArray<MarketingStepArtifactDefinition> =
-  deepFreeze([
+const marketingStepArtifactDefinitions: ReadonlyArray<MarketingStepArtifactDefinition> = deepFreeze(
+  [
     step(
       "marketing_strategy",
       "alignment",
@@ -1100,7 +1412,8 @@ export const marketingStepArtifactDefinitions: ReadonlyArray<MarketingStepArtifa
       3,
       "stage:text,audience:text,touchpoint:text,engagement_goal:text,owner:text,measurement_signal:text",
     ),
-  ]);
+  ],
+);
 
 interface ParentSeed {
   readonly workflowKey: MarketingWorkflowKey;
@@ -1224,7 +1537,7 @@ const stepsByParentKey = Map.groupBy(
   ({ parentArtifactDefinitionKey }) => parentArtifactDefinitionKey,
 );
 
-export const marketingParentArtifactDefinitions: ReadonlyArray<MarketingParentArtifactDefinition> =
+const marketingParentArtifactDefinitions: ReadonlyArray<MarketingParentArtifactDefinition> =
   deepFreeze(
     parentSeeds.map((seed) => {
       const children = [...(stepsByParentKey.get(seed.key) ?? [])].toSorted(
@@ -1241,8 +1554,9 @@ export const marketingParentArtifactDefinitions: ReadonlyArray<MarketingParentAr
         family: seed.family,
         schema: schemaReference(seed.family),
         renderer: rendererReference(seed.family),
-        fields: parseFields(seed.fields),
-        sourceFloor: parentSourceFloor,
+        extension: extensionForProfile(seed.key, seed.family),
+        fields: parseFields(seed.key, seed.fields),
+        sourceFloor: parentSourceFloor(seed.key),
         expectedStepDefinitionKeys: children.map(({ key }) => key),
         requiredStepDefinitionKeys: children
           .filter(({ requirement }) => requirement === "required")
@@ -1362,7 +1676,7 @@ const stageSeeds: ReadonlyArray<StageSeed> = [
   },
 ];
 
-export const marketingWorkflowStageDefinitions: ReadonlyArray<MarketingWorkflowStageDefinition> =
+const marketingWorkflowStageDefinitions: ReadonlyArray<MarketingWorkflowStageDefinition> =
   deepFreeze(
     stageSeeds.map((seed) => ({
       key: seed.key,
@@ -1387,7 +1701,7 @@ const stagesByWorkflowKey = Map.groupBy(
   ({ workflowKey }) => workflowKey,
 );
 
-export const marketingWorkflowDefinitions: ReadonlyArray<MarketingWorkflowDefinition> = deepFreeze([
+const marketingWorkflowDefinitions: ReadonlyArray<MarketingWorkflowDefinition> = deepFreeze([
   {
     key: "marketing-strategy",
     version: MARKETING_WORKFLOW_CATALOG_VERSION,
@@ -1420,7 +1734,7 @@ export interface MarketingWorkflowCatalog {
   readonly steps: ReadonlyArray<MarketingStepArtifactDefinition>;
 }
 
-export const marketingWorkflowCatalog: MarketingWorkflowCatalog = deepFreeze({
+const marketingWorkflowCatalog: MarketingWorkflowCatalog = deepFreeze({
   key: MARKETING_WORKFLOW_CATALOG_KEY,
   version: MARKETING_WORKFLOW_CATALOG_VERSION,
   workflows: marketingWorkflowDefinitions,
@@ -1428,56 +1742,197 @@ export const marketingWorkflowCatalog: MarketingWorkflowCatalog = deepFreeze({
   steps: marketingStepArtifactDefinitions,
 });
 
+const versionedKey = (version: number, key: string): string => `${version}/${key}`;
+
 const artifactDefinitionsByKey = new Map<string, MarketingArtifactDefinition>(
   [...marketingParentArtifactDefinitions, ...marketingStepArtifactDefinitions].map((definition) => [
-    definition.key,
+    versionedKey(definition.version, definition.key),
     definition,
   ]),
 );
 const workflowDefinitionsByKey = new Map(
-  marketingWorkflowDefinitions.map((definition) => [definition.key, definition]),
+  marketingWorkflowDefinitions.map((definition) => [
+    versionedKey(definition.version, definition.key),
+    definition,
+  ]),
 );
 const stageDefinitionsByReference = new Map(
   marketingWorkflowDefinitions.flatMap((workflow) =>
-    workflow.stages.map((stage) => [`${workflow.key}/${stage.key}`, stage] as const),
+    workflow.stages.map(
+      (stage) => [versionedKey(stage.version, `${workflow.key}/${stage.key}`), stage] as const,
+    ),
   ),
 );
+const familyRegistrationsByReference = new Map(
+  familyRegistrations.map((registration) => [
+    versionedKey(registration.version, registration.family),
+    registration,
+  ]),
+);
+const rendererRegistrationsByReference = new Map(
+  rendererRegistrations.map((registration) => [
+    versionedKey(registration.renderer.version, registration.renderer.key),
+    registration,
+  ]),
+);
+const stageDecisionRuleRegistrationsByReference = new Map([
+  [
+    versionedKey(stageDecisionRuleRegistration.version, stageDecisionRuleRegistration.key),
+    stageDecisionRuleRegistration,
+  ],
+]);
+
+const cloneFrozen = <T>(value: T): T => deepFreeze(structuredClone(value));
+
+const compareCanonicalText = (left: string, right: string): number => {
+  const length = Math.min(left.length, right.length);
+  for (let index = 0; index < length; index += 1) {
+    const difference = left.charCodeAt(index) - right.charCodeAt(index);
+    if (difference !== 0) return difference;
+  }
+  return left.length - right.length;
+};
+
+const equivalentStringArrays = (
+  left: ReadonlyArray<string>,
+  right: ReadonlyArray<string>,
+): boolean => left.length === right.length && left.every((value, index) => value === right[index]);
+
+const canonicalJson = (value: unknown): unknown => {
+  if (Array.isArray(value)) return value.map(canonicalJson);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Readonly<Record<string, unknown>>)
+        .toSorted(([left], [right]) => compareCanonicalText(left, right))
+        .map(([key, child]) => [key, canonicalJson(child)]),
+    );
+  }
+  return value;
+};
+
+const sha256 = (value: unknown): string =>
+  NodeCrypto.createHash("sha256")
+    .update(JSON.stringify(canonicalJson(value)))
+    .digest("hex");
+
+export interface MarketingWorkflowGoldenManifest {
+  readonly format: "auldric-marketing-workflow-golden-manifest-v1";
+  readonly catalogKey: typeof MARKETING_WORKFLOW_CATALOG_KEY;
+  readonly catalogVersion: typeof MARKETING_WORKFLOW_CATALOG_VERSION;
+  readonly rowCount: 71;
+  readonly sha256: string;
+  readonly rows: ReadonlyArray<MarketingStepArtifactDefinition>;
+}
+
+const marketingWorkflowGoldenRows = deepFreeze(
+  marketingStepArtifactDefinitions.map((definition) => cloneFrozen(definition)),
+);
+
+export const MARKETING_WORKFLOW_GOLDEN_MANIFEST_SHA256 =
+  "3f42f42646dc85034e6bd51a894b13925085364b7c5bfdb53c4a1d5115f4ef44" as const;
+
+const marketingWorkflowGoldenManifest: MarketingWorkflowGoldenManifest = deepFreeze({
+  format: "auldric-marketing-workflow-golden-manifest-v1",
+  catalogKey: MARKETING_WORKFLOW_CATALOG_KEY,
+  catalogVersion: MARKETING_WORKFLOW_CATALOG_VERSION,
+  rowCount: 71,
+  sha256: MARKETING_WORKFLOW_GOLDEN_MANIFEST_SHA256,
+  rows: marketingWorkflowGoldenRows,
+});
+
+export const getMarketingWorkflowCatalog = (): MarketingWorkflowCatalog =>
+  cloneFrozen(marketingWorkflowCatalog);
+
+export const getMarketingWorkflowGoldenManifest = (): MarketingWorkflowGoldenManifest =>
+  cloneFrozen(marketingWorkflowGoldenManifest);
+
+export const listMarketingStepArtifactDefinitions =
+  (): ReadonlyArray<MarketingStepArtifactDefinition> =>
+    cloneFrozen(marketingStepArtifactDefinitions);
+
+export const listMarketingParentArtifactDefinitions =
+  (): ReadonlyArray<MarketingParentArtifactDefinition> =>
+    cloneFrozen(marketingParentArtifactDefinitions);
+
+export const listMarketingWorkflowDefinitions = (): ReadonlyArray<MarketingWorkflowDefinition> =>
+  cloneFrozen(marketingWorkflowDefinitions);
+
+export const listMarketingArtifactFamilyRegistrations =
+  (): ReadonlyArray<MarketingArtifactFamilyRegistration> => cloneFrozen(familyRegistrations);
+
+export const listMarketingArtifactRendererRegistrations =
+  (): ReadonlyArray<MarketingArtifactRendererRegistration> => cloneFrozen(rendererRegistrations);
+
+export const listMarketingStageDecisionRuleRegistrations =
+  (): ReadonlyArray<MarketingStageDecisionRuleRegistration> =>
+    cloneFrozen([...stageDecisionRuleRegistrationsByReference.values()]);
 
 export const getMarketingArtifactDefinition = (
   key: string,
-): MarketingArtifactDefinition | undefined => artifactDefinitionsByKey.get(key);
+  version: number = MARKETING_WORKFLOW_CATALOG_VERSION,
+): MarketingArtifactDefinition | undefined => {
+  const definition = artifactDefinitionsByKey.get(versionedKey(version, key));
+  return definition === undefined ? undefined : cloneFrozen(definition);
+};
 
 export const getMarketingWorkflowDefinition = (
   key: MarketingWorkflowKey,
-): MarketingWorkflowDefinition | undefined => workflowDefinitionsByKey.get(key);
+  version: number = MARKETING_WORKFLOW_CATALOG_VERSION,
+): MarketingWorkflowDefinition | undefined => {
+  const definition = workflowDefinitionsByKey.get(versionedKey(version, key));
+  return definition === undefined ? undefined : cloneFrozen(definition);
+};
 
 export const getMarketingWorkflowStageDefinition = (
   workflow: MarketingWorkflowKey,
   key: string,
-): MarketingWorkflowStageDefinition | undefined =>
-  stageDefinitionsByReference.get(`${workflow}/${key}`);
+  version: number = MARKETING_WORKFLOW_CATALOG_VERSION,
+): MarketingWorkflowStageDefinition | undefined => {
+  const definition = stageDefinitionsByReference.get(versionedKey(version, `${workflow}/${key}`));
+  return definition === undefined ? undefined : cloneFrozen(definition);
+};
+
+export const getMarketingArtifactFamilyRegistration = (
+  family: MarketingArtifactFamily,
+  version: number = MARKETING_WORKFLOW_CATALOG_VERSION,
+): MarketingArtifactFamilyRegistration | undefined => {
+  const registration = familyRegistrationsByReference.get(versionedKey(version, family));
+  return registration === undefined ? undefined : cloneFrozen(registration);
+};
+
+export const getMarketingArtifactRendererRegistration = (
+  key: string,
+  version: number = MARKETING_WORKFLOW_CATALOG_VERSION,
+): MarketingArtifactRendererRegistration | undefined => {
+  const registration = rendererRegistrationsByReference.get(versionedKey(version, key));
+  return registration === undefined ? undefined : cloneFrozen(registration);
+};
+
+export const getMarketingStageDecisionRuleRegistration = (
+  version: number = MARKETING_WORKFLOW_CATALOG_VERSION,
+): MarketingStageDecisionRuleRegistration | undefined => {
+  const registration = stageDecisionRuleRegistrationsByReference.get(
+    versionedKey(version, "marketing/stage-decision"),
+  );
+  return registration === undefined ? undefined : cloneFrozen(registration);
+};
 
 export const isMarketingArtifactSchemaReference = (
   reference: MarketingCanonicalSchemaReference,
 ): boolean =>
-  marketingArtifactFamilies.some(
-    (family) =>
-      reference.key === schemaReference(family).key &&
-      reference.version === MARKETING_WORKFLOW_CATALOG_VERSION,
+  familyRegistrations.some(
+    ({ schema }) => schema.key === reference.key && schema.version === reference.version,
   );
 
 export const isMarketingArtifactRendererReference = (
   reference: MarketingRegisteredRendererReference,
-): boolean =>
-  marketingArtifactFamilies.some(
-    (family) =>
-      reference.key === rendererReference(family).key &&
-      reference.version === MARKETING_WORKFLOW_CATALOG_VERSION,
-  );
+): boolean => rendererRegistrationsByReference.has(versionedKey(reference.version, reference.key));
 
 export const validateMarketingWorkflowCatalog = (): ReadonlyArray<string> => {
   const issues: string[] = [];
   const definitionKeys = new Set<string>();
+  const registeredEnumFields = new Set<string>();
+  const sourceFloorKeys = new Set<string>();
   const stageReferences = new Set<string>();
   const parentMembershipCount = new Map<string, number>();
   const stepMembershipCount = new Map<string, number>();
@@ -1491,6 +1946,95 @@ export const validateMarketingWorkflowCatalog = (): ReadonlyArray<string> => {
     const fieldKeys = definition.fields.map(({ key }) => key);
     if (new Set(fieldKeys).size !== fieldKeys.length)
       issues.push(`duplicate fields: ${definition.key}`);
+    for (const field of definition.fields) {
+      if (field.value.kind === "enum") {
+        const reference = `${definition.key}/${field.key}`;
+        registeredEnumFields.add(reference);
+        if (
+          field.value.values.length === 0 ||
+          new Set(field.value.values).size !== field.value.values.length
+        ) {
+          issues.push(`invalid enum values: ${reference}`);
+        }
+      }
+    }
+    const familyRegistration = familyRegistrationsByReference.get(
+      versionedKey(definition.version, definition.family),
+    );
+    const rendererRegistration = rendererRegistrationsByReference.get(
+      versionedKey(definition.renderer.version, definition.renderer.key),
+    );
+    if (
+      familyRegistration === undefined ||
+      familyRegistration.schema.key !== definition.schema.key ||
+      familyRegistration.schema.version !== definition.schema.version ||
+      familyRegistration.renderer.key !== definition.renderer.key ||
+      familyRegistration.renderer.version !== definition.renderer.version ||
+      rendererRegistration?.family !== definition.family
+    ) {
+      issues.push(`artifact family/schema/renderer mismatch: ${definition.key}`);
+    }
+    const expectedDefinitionKey = `marketing/artifact/${definition.kind}/${definition.key}`;
+    if (
+      definition.definition.key !== expectedDefinitionKey ||
+      definition.definition.version !== definition.version ||
+      definition.extension.key !== `marketing/artifact-extension/${definition.key}` ||
+      definition.extension.version !== definition.version
+    ) {
+      issues.push(`artifact profile registration mismatch: ${definition.key}`);
+    }
+    if (sourceFloorKeys.has(definition.sourceFloor.key)) {
+      issues.push(`duplicate source-floor profile: ${definition.sourceFloor.key}`);
+    }
+    sourceFloorKeys.add(definition.sourceFloor.key);
+    if (definition.sourceFloor.key !== `marketing/source-floor/${definition.key}`) {
+      issues.push(`source-floor profile mismatch: ${definition.key}`);
+    }
+    const requirementKinds = definition.sourceFloor.requirements.map(({ kind }) => kind);
+    if (
+      new Set(requirementKinds).size !== requirementKinds.length ||
+      !equivalentStringArrays(
+        requirementKinds.toSorted(compareCanonicalText),
+        [...definition.sourceFloor.acceptedSourceKinds].toSorted(compareCanonicalText),
+      )
+    ) {
+      issues.push(`source-floor kind registration mismatch: ${definition.key}`);
+    }
+    if (definition.sourceFloor.acceptedSourceKinds.includes("transcript")) {
+      issues.push(`transcript is not an approved workflow source kind: ${definition.key}`);
+    }
+    if (
+      definition.sourceFloor.requirements.some(
+        ({ freshnessPolicy }) => freshnessPolicy !== definition.sourceFloor.freshnessPolicy,
+      )
+    ) {
+      issues.push(`source-floor freshness registration mismatch: ${definition.key}`);
+    }
+    if (
+      definition.kind === "step" &&
+      !definition.sourceFloor.requirements.some(
+        ({ kind, requirement, minimumDistinctSourceRevisions }) =>
+          kind === "workspace-document" &&
+          requirement === "required" &&
+          minimumDistinctSourceRevisions === 1,
+      )
+    ) {
+      issues.push(
+        `step source-floor must require its classified workspace document: ${definition.key}`,
+      );
+    }
+    if (
+      definition.kind === "step" &&
+      definition.family === "dashboard" &&
+      (definition.sourceFloor.minimumDistinctSourceRevisions < 2 ||
+        definition.sourceFloor.acceptedSourceKinds.includes("transcript") ||
+        definition.sourceFloor.freshnessPolicy !== "current-required")
+    ) {
+      issues.push(`dashboard source floor is not decision-safe: ${definition.key}`);
+    }
+  }
+  for (const reference of Object.keys(enumValuesByProfileField)) {
+    if (!registeredEnumFields.has(reference)) issues.push(`unused enum registration: ${reference}`);
   }
   if (marketingWorkflowDefinitions.length !== 2) {
     issues.push("catalog must contain exactly Marketing Strategy and GTM workflows");
@@ -1513,7 +2057,9 @@ export const validateMarketingWorkflowCatalog = (): ReadonlyArray<string> => {
         stage.parentArtifactDefinitionKey,
         (parentMembershipCount.get(stage.parentArtifactDefinitionKey) ?? 0) + 1,
       );
-      const parent = artifactDefinitionsByKey.get(stage.parentArtifactDefinitionKey);
+      const parent = artifactDefinitionsByKey.get(
+        versionedKey(stage.version, stage.parentArtifactDefinitionKey),
+      );
       if (
         parent?.kind !== "parent" ||
         parent.workflowKey !== workflow.key ||
@@ -1530,7 +2076,9 @@ export const validateMarketingWorkflowCatalog = (): ReadonlyArray<string> => {
       ) {
         issues.push(`parent child order mismatch: ${stageReference}`);
       }
-      const steps = stage.stepDefinitionKeys.map((key) => artifactDefinitionsByKey.get(key));
+      const steps = stage.stepDefinitionKeys.map((key) =>
+        artifactDefinitionsByKey.get(versionedKey(stage.version, key)),
+      );
       if (steps.some((definition) => definition?.kind !== "step")) {
         issues.push(`invalid stage child membership: ${workflow.key}/${stage.key}`);
       }
@@ -1583,6 +2131,33 @@ export const validateMarketingWorkflowCatalog = (): ReadonlyArray<string> => {
     issues.push("catalog must contain 12 parent artifacts");
   if (new Set(marketingStepArtifactDefinitions.map(({ family }) => family)).size !== 7) {
     issues.push("all seven artifact families must be represented");
+  }
+  if (familyRegistrations.length !== marketingArtifactFamilies.length) {
+    issues.push("all seven family/schema registrations must be exact");
+  }
+  if (rendererRegistrations.length !== marketingArtifactFamilies.length) {
+    issues.push("all seven renderer registrations must be exact");
+  }
+  if (stageDecisionRuleRegistrationsByReference.size !== 1) {
+    issues.push("the versioned composite stage-decision rule must be registered exactly once");
+  }
+  for (const familyRegistration of familyRegistrations) {
+    const renderer = rendererRegistrationsByReference.get(
+      versionedKey(familyRegistration.renderer.version, familyRegistration.renderer.key),
+    );
+    if (
+      renderer?.family !== familyRegistration.family ||
+      renderer.projectionKind !== familyRegistration.projectionKind
+    ) {
+      issues.push(`family renderer mismatch: ${familyRegistration.family}`);
+    }
+  }
+  if (
+    marketingWorkflowGoldenManifest.rowCount !== 71 ||
+    marketingWorkflowGoldenManifest.rows.length !== 71 ||
+    marketingWorkflowGoldenManifest.sha256 !== sha256(marketingWorkflowGoldenManifest.rows)
+  ) {
+    issues.push("golden manifest authentication failed");
   }
   return issues.toSorted();
 };

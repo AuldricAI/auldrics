@@ -1,397 +1,61 @@
+// @effect-diagnostics nodeBuiltinImport:off - immutable registry snapshots use local SHA-256 membership digests.
+import * as NodeCrypto from "node:crypto";
+
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import {
   type MarketingCanonicalDefinitionReference,
-  MarketingCanonicalDefinitionReference as MarketingCanonicalDefinitionReferenceSchema,
   type MarketingCanonicalJson,
   type MarketingCanonicalRevisionReference,
   MarketingCanonicalRevisionReference as MarketingCanonicalRevisionReferenceSchema,
   type MarketingCanonicalSchemaReference,
-  MarketingCanonicalSchemaReference as MarketingCanonicalSchemaReferenceSchema,
   type MarketingRegisteredRendererReference,
-  MarketingRegisteredRendererReference as MarketingRegisteredRendererReferenceSchema,
   type MarketingSourceLineageReference,
   MarketingSourceLineageReference as MarketingSourceLineageReferenceSchema,
 } from "./canonical.ts";
-import { MarketingArtifactId, MarketingCanonicalRevisionId } from "./identity.ts";
+import { MarketingArtifactId } from "./identity.ts";
 import {
   getMarketingArtifactDefinition,
+  getMarketingArtifactFamilyRegistration,
+  getMarketingArtifactRendererRegistration,
+  getMarketingStageDecisionRuleRegistration,
   getMarketingWorkflowDefinition,
   getMarketingWorkflowStageDefinition,
   MARKETING_WORKFLOW_CATALOG_KEY,
   MARKETING_WORKFLOW_CATALOG_VERSION,
+  MARKETING_WORKFLOW_GOLDEN_MANIFEST_SHA256,
   type MarketingArtifactDefinition,
-  type MarketingArtifactFieldDefinition,
-  type MarketingArtifactFieldValueType as CatalogMarketingArtifactFieldValueType,
-  type MarketingArtifactSourceFloor,
+  type MarketingArtifactFamilyRegistration,
+  type MarketingArtifactRendererRegistration,
   type MarketingParentArtifactDefinition,
-  type MarketingSourceCapability as CatalogMarketingSourceCapability,
+  type MarketingStageDecisionRuleRegistration,
   type MarketingStepArtifactDefinition,
   type MarketingStepRequirement,
-  type MarketingWorkflowKey as CatalogMarketingWorkflowKey,
+  type MarketingWorkflowDefinition,
+  type MarketingWorkflowKey,
   type MarketingWorkflowStageDefinition,
-  marketingArtifactFamilies,
-  marketingWorkflowCatalog,
 } from "./workflowCatalog.ts";
+import {
+  MarketingArtifactExtensionRecord,
+  MarketingArtifactFamilyPayload,
+  MarketingArtifactTypedValue,
+  marketingArtifactFamilyPayloadMatches,
+  type MarketingArtifactExtensionRecord as MarketingArtifactExtensionRecordType,
+  type MarketingArtifactFamilyPayload as MarketingArtifactFamilyPayloadType,
+  validateMarketingArtifactFieldValue,
+} from "./workflowValue.ts";
 
-const TrimmedText = Schema.String.check(
-  Schema.isTrimmed(),
-  Schema.isNonEmpty(),
-  Schema.isMaxLength(20_000),
-);
-const CatalogKey = Schema.String.check(
-  Schema.isTrimmed(),
-  Schema.isNonEmpty(),
-  Schema.isMaxLength(200),
+const strict = <S extends Schema.Top>(schema: S) =>
+  schema.annotate({ parseOptions: { errors: "all", onExcessProperty: "error" } });
+const TrimmedText = (maximum: number) =>
+  Schema.String.check(Schema.isTrimmed(), Schema.isNonEmpty(), Schema.isMaxLength(maximum));
+const CatalogKey = TrimmedText(200).check(
   Schema.isPattern(/^[a-z0-9](?:[a-z0-9._/-]{0,198}[a-z0-9])?$/u),
 );
-const FiniteNumber = Schema.Number.check(Schema.isFinite());
-const NonNegativeInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+const Sha256 = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/u));
 const PositiveInt = Schema.Int.check(Schema.isGreaterThan(0));
-
-export const MarketingWorkflowKey = Schema.Literals(["marketing-strategy", "gtm"]);
-export type MarketingWorkflowKey = CatalogMarketingWorkflowKey;
-export const MarketingArtifactFamily = Schema.Literals(marketingArtifactFamilies);
-export const MarketingArtifactFieldValueType = Schema.Literals([
-  "text",
-  "number",
-  "money",
-  "percentage",
-  "enum",
-  "date",
-  "duration",
-]);
-export type MarketingArtifactFieldValueType = CatalogMarketingArtifactFieldValueType;
-export const MarketingSourceCapability = Schema.Literals([
-  "workspace-document",
-  "transcript",
-  "analytics",
-  "manual-answer",
-  "public-research",
-]);
-export type MarketingSourceCapability = CatalogMarketingSourceCapability;
-export const MarketingSourceFreshness = Schema.Literals(["current", "stale", "unknown"]);
-export type MarketingSourceFreshness = typeof MarketingSourceFreshness.Type;
-
-const ArtifactFieldDefinition = Schema.Struct({
-  key: CatalogKey,
-  label: TrimmedText,
-  valueType: MarketingArtifactFieldValueType,
-  required: Schema.Literal(true),
-});
-
-const ArtifactSourceFloor = Schema.Struct({
-  minimumAcceptedSources: NonNegativeInt,
-  minimumCurrentSources: NonNegativeInt,
-  acceptedCapabilities: Schema.Array(MarketingSourceCapability),
-  sourceContentUse: Schema.Literal("evidence-only"),
-});
-
-const StepArtifactDefinitionSnapshot = Schema.Struct({
-  kind: Schema.Literal("step"),
-  key: CatalogKey,
-  version: Schema.Literal(MARKETING_WORKFLOW_CATALOG_VERSION),
-  definition: MarketingCanonicalDefinitionReferenceSchema,
-  workflowKey: MarketingWorkflowKey,
-  stageKey: CatalogKey,
-  parentArtifactDefinitionKey: CatalogKey,
-  title: TrimmedText,
-  family: MarketingArtifactFamily,
-  schema: MarketingCanonicalSchemaReferenceSchema,
-  renderer: MarketingRegisteredRendererReferenceSchema,
-  requirement: Schema.Literals(["required", "optional"]),
-  order: NonNegativeInt,
-  fields: Schema.Array(ArtifactFieldDefinition).check(Schema.isMinLength(1)),
-  sourceFloor: ArtifactSourceFloor,
-});
-
-const ParentArtifactDefinitionSnapshot = Schema.Struct({
-  kind: Schema.Literal("parent"),
-  key: CatalogKey,
-  version: Schema.Literal(MARKETING_WORKFLOW_CATALOG_VERSION),
-  definition: MarketingCanonicalDefinitionReferenceSchema,
-  workflowKey: MarketingWorkflowKey,
-  stageKey: CatalogKey,
-  title: TrimmedText,
-  family: MarketingArtifactFamily,
-  schema: MarketingCanonicalSchemaReferenceSchema,
-  renderer: MarketingRegisteredRendererReferenceSchema,
-  fields: Schema.Array(ArtifactFieldDefinition).check(Schema.isMinLength(1)),
-  sourceFloor: ArtifactSourceFloor,
-  expectedStepDefinitionKeys: Schema.Array(CatalogKey).check(Schema.isMinLength(1)),
-  requiredStepDefinitionKeys: Schema.Array(CatalogKey).check(Schema.isMinLength(1)),
-  optionalStepDefinitionKeys: Schema.Array(CatalogKey),
-});
-
-export const MarketingArtifactDefinitionSnapshot = Schema.Union([
-  StepArtifactDefinitionSnapshot,
-  ParentArtifactDefinitionSnapshot,
-]);
-export type MarketingArtifactDefinitionSnapshot = typeof MarketingArtifactDefinitionSnapshot.Type;
-
-const WorkflowDefinitionSnapshot = Schema.Struct({
-  key: MarketingWorkflowKey,
-  version: Schema.Literal(MARKETING_WORKFLOW_CATALOG_VERSION),
-  definition: MarketingCanonicalDefinitionReferenceSchema,
-  title: TrimmedText,
-});
-
-const StageDefinitionSnapshot = Schema.Struct({
-  key: CatalogKey,
-  workflowKey: MarketingWorkflowKey,
-  version: Schema.Literal(MARKETING_WORKFLOW_CATALOG_VERSION),
-  definition: MarketingCanonicalDefinitionReferenceSchema,
-  title: TrimmedText,
-  order: NonNegativeInt,
-  parentArtifactDefinitionKey: CatalogKey,
-  sourceFloor: Schema.Struct({
-    policy: Schema.Literal("each-required-child-meets-its-source-floor"),
-    auditedSourceAssetCount: PositiveInt,
-  }),
-  stepDefinitionKeys: Schema.Array(CatalogKey).check(Schema.isMinLength(1)),
-});
-
-export const MarketingArtifactRegistrySnapshot = Schema.Struct({
-  catalogKey: Schema.Literal(MARKETING_WORKFLOW_CATALOG_KEY),
-  catalogVersion: Schema.Literal(MARKETING_WORKFLOW_CATALOG_VERSION),
-  rollupRuleVersion: Schema.Literal(1),
-  workflow: WorkflowDefinitionSnapshot,
-  stage: StageDefinitionSnapshot,
-  artifactDefinition: MarketingArtifactDefinitionSnapshot,
-});
-export type MarketingArtifactRegistrySnapshot = typeof MarketingArtifactRegistrySnapshot.Type;
-
-export const MarketingArtifactSourceCoverageItem = Schema.Struct({
-  source: MarketingSourceLineageReferenceSchema,
-  capability: MarketingSourceCapability,
-  freshness: MarketingSourceFreshness,
-});
-export type MarketingArtifactSourceCoverageItem = typeof MarketingArtifactSourceCoverageItem.Type;
-
-export const MarketingArtifactSourceCoverage = Schema.Struct({
-  sources: Schema.Array(MarketingArtifactSourceCoverageItem).check(Schema.isMaxLength(200)),
-  missingRequirements: Schema.Array(TrimmedText).check(Schema.isMaxLength(50)),
-});
-export type MarketingArtifactSourceCoverage = typeof MarketingArtifactSourceCoverage.Type;
-
-export const MarketingArtifactAssumption = Schema.Struct({
-  key: CatalogKey,
-  statement: TrimmedText,
-  validationActionKey: Schema.optionalKey(CatalogKey),
-});
-export type MarketingArtifactAssumption = typeof MarketingArtifactAssumption.Type;
-
-export const MarketingArtifactRisk = Schema.Struct({
-  key: CatalogKey,
-  statement: TrimmedText,
-  severity: Schema.Literals(["low", "medium", "high", "critical"]),
-  mitigation: Schema.optionalKey(TrimmedText),
-});
-export type MarketingArtifactRisk = typeof MarketingArtifactRisk.Type;
-
-export const MarketingArtifactMissingInput = Schema.Struct({
-  key: CatalogKey,
-  description: TrimmedText,
-  blocking: Schema.Boolean,
-});
-export type MarketingArtifactMissingInput = typeof MarketingArtifactMissingInput.Type;
-
-export const MarketingArtifactNextAction = Schema.Struct({
-  key: CatalogKey,
-  action: TrimmedText,
-  owner: TrimmedText,
-  completionPoint: TrimmedText,
-  successSignal: TrimmedText,
-});
-export type MarketingArtifactNextAction = typeof MarketingArtifactNextAction.Type;
-
-export const MarketingArtifactFieldValue = Schema.Union([TrimmedText, FiniteNumber]);
-export type MarketingArtifactFieldValue = typeof MarketingArtifactFieldValue.Type;
-
-export const MarketingWorkflowArtifactMember = Schema.Struct({
-  key: CatalogKey,
-  title: TrimmedText,
-  fields: Schema.Record(CatalogKey, MarketingArtifactFieldValue),
-  evidenceRevisionIds: Schema.Array(MarketingCanonicalRevisionId).check(Schema.isMaxLength(200)),
-  assumptionKeys: Schema.Array(CatalogKey).check(Schema.isMaxLength(50)),
-});
-export type MarketingWorkflowArtifactMember = typeof MarketingWorkflowArtifactMember.Type;
-
-export const MarketingChildArtifactReadiness = Schema.Literals([
-  "invalid",
-  "needs-sources",
-  "stale",
-  "blocked",
-  "partial",
-  "ready-for-review",
-]);
-export type MarketingChildArtifactReadiness = typeof MarketingChildArtifactReadiness.Type;
-
-const StepArtifactRollupTarget = Schema.Struct({
-  artifactId: MarketingArtifactId,
-  revision: MarketingCanonicalRevisionReferenceSchema,
-});
-
-export const MarketingStepArtifactRollupEntry = Schema.Struct({
-  stepDefinitionKey: CatalogKey,
-  requirement: Schema.Literals(["required", "optional"]),
-  artifact: Schema.optionalKey(StepArtifactRollupTarget),
-  readiness: Schema.Literals([
-    "missing",
-    "invalid",
-    "needs-sources",
-    "stale",
-    "blocked",
-    "partial",
-    "ready-for-review",
-  ]),
-  /** Issue #11 owns the review transition and is the only production source for this signal. */
-  hasAcceptedReview: Schema.Boolean,
-});
-export type MarketingStepArtifactRollupEntry = typeof MarketingStepArtifactRollupEntry.Type;
-
-export const MarketingWorkflowArtifactPayload = Schema.Struct({
-  kind: Schema.Literal("marketing-workflow-artifact"),
-  payloadVersion: Schema.Literal(1),
-  artifactDefinitionKey: CatalogKey,
-  registrySnapshot: MarketingArtifactRegistrySnapshot,
-  title: TrimmedText,
-  summary: TrimmedText,
-  sourceCoverage: MarketingArtifactSourceCoverage,
-  assumptions: Schema.Array(MarketingArtifactAssumption).check(Schema.isMaxLength(100)),
-  risks: Schema.Array(MarketingArtifactRisk).check(Schema.isMaxLength(100)),
-  missingInputs: Schema.Array(MarketingArtifactMissingInput).check(Schema.isMaxLength(100)),
-  nextActions: Schema.Array(MarketingArtifactNextAction).check(
-    Schema.isMinLength(1),
-    Schema.isMaxLength(100),
-  ),
-  members: Schema.Array(MarketingWorkflowArtifactMember).check(
-    Schema.isMinLength(1),
-    Schema.isMaxLength(500),
-  ),
-  stepArtifactRollup: Schema.optionalKey(
-    Schema.Array(MarketingStepArtifactRollupEntry).check(Schema.isMaxLength(100)),
-  ),
-});
-export type MarketingWorkflowArtifactPayload = typeof MarketingWorkflowArtifactPayload.Type;
-
-export type MarketingArtifactValidationIssueCode =
-  | "invalid-payload-envelope"
-  | "artifact-definition-unregistered"
-  | "artifact-definition-mismatch"
-  | "registry-snapshot-mismatch"
-  | "duplicate-source-reference"
-  | "source-lineage-mismatch"
-  | "source-capability-not-accepted"
-  | "duplicate-envelope-key"
-  | "duplicate-member-key"
-  | "member-fields-mismatch"
-  | "member-field-value-invalid"
-  | "member-evidence-reference-missing"
-  | "member-assumption-reference-missing"
-  | "member-claim-unqualified"
-  | "child-rollup-forbidden"
-  | "parent-rollup-required"
-  | "rollup-membership-mismatch"
-  | "rollup-requirement-mismatch"
-  | "rollup-state-mismatch"
-  | "duplicate-rollup-artifact";
-
-export interface MarketingArtifactValidationIssue {
-  readonly code: MarketingArtifactValidationIssueCode;
-  readonly path: string;
-  readonly message: string;
-}
-
-export type MarketingArtifactValidationResult =
-  | {
-      readonly valid: true;
-      readonly payload: MarketingWorkflowArtifactPayload;
-      readonly definition: MarketingArtifactDefinitionSnapshot;
-    }
-  | {
-      readonly valid: false;
-      readonly issues: ReadonlyArray<MarketingArtifactValidationIssue>;
-    };
-
-const decodePayload = Schema.decodeUnknownOption(MarketingWorkflowArtifactPayload, {
-  onExcessProperty: "error",
-});
-
-const snapshotArtifactDefinition = (
-  definition: MarketingArtifactDefinition,
-): MarketingArtifactDefinitionSnapshot => {
-  if (definition.kind === "step") {
-    return {
-      kind: definition.kind,
-      key: definition.key,
-      version: definition.version,
-      definition: definition.definition,
-      workflowKey: definition.workflowKey,
-      stageKey: definition.stageKey,
-      parentArtifactDefinitionKey: definition.parentArtifactDefinitionKey,
-      title: definition.title,
-      family: definition.family,
-      schema: definition.schema,
-      renderer: definition.renderer,
-      requirement: definition.requirement,
-      order: definition.order,
-      fields: definition.fields,
-      sourceFloor: definition.sourceFloor,
-    };
-  }
-  return {
-    kind: definition.kind,
-    key: definition.key,
-    version: definition.version,
-    definition: definition.definition,
-    workflowKey: definition.workflowKey,
-    stageKey: definition.stageKey,
-    title: definition.title,
-    family: definition.family,
-    schema: definition.schema,
-    renderer: definition.renderer,
-    fields: definition.fields,
-    sourceFloor: definition.sourceFloor,
-    expectedStepDefinitionKeys: definition.expectedStepDefinitionKeys,
-    requiredStepDefinitionKeys: definition.requiredStepDefinitionKeys,
-    optionalStepDefinitionKeys: definition.optionalStepDefinitionKeys,
-  };
-};
-
-export const createMarketingArtifactRegistrySnapshot = (
-  definition: MarketingArtifactDefinition,
-): MarketingArtifactRegistrySnapshot => {
-  const workflow = getMarketingWorkflowDefinition(definition.workflowKey);
-  const stage = getMarketingWorkflowStageDefinition(definition.workflowKey, definition.stageKey);
-  if (workflow === undefined || stage === undefined) {
-    throw new Error(`Marketing artifact definition has no workflow stage: ${definition.key}`);
-  }
-  return {
-    catalogKey: MARKETING_WORKFLOW_CATALOG_KEY,
-    catalogVersion: MARKETING_WORKFLOW_CATALOG_VERSION,
-    rollupRuleVersion: 1,
-    workflow: {
-      key: workflow.key,
-      version: workflow.version,
-      definition: workflow.definition,
-      title: workflow.title,
-    },
-    stage: {
-      key: stage.key,
-      workflowKey: definition.workflowKey,
-      version: stage.version,
-      definition: stage.definition,
-      title: stage.title,
-      order: stage.order,
-      parentArtifactDefinitionKey: stage.parentArtifactDefinitionKey,
-      sourceFloor: stage.sourceFloor,
-      stepDefinitionKeys: stage.stepDefinitionKeys,
-    },
-    artifactDefinition: snapshotArtifactDefinition(definition),
-  };
-};
+const NonNegativeInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 
 const compareText = (left: string, right: string): number => {
   const length = Math.min(left.length, right.length);
@@ -417,282 +81,1196 @@ const canonicalJson = (value: unknown): unknown => {
 const equivalentJson = (left: unknown, right: unknown): boolean =>
   JSON.stringify(canonicalJson(left)) === JSON.stringify(canonicalJson(right));
 
-const snapshotIsInternallyConsistent = (snapshot: MarketingArtifactRegistrySnapshot): boolean => {
-  const definition = snapshot.artifactDefinition;
-  const expectedDefinitionKey = `marketing/artifact/${definition.kind}/${definition.key}`;
-  const expectedSchemaKey = `marketing/artifact/${definition.family}`;
-  const expectedRendererKey = `marketing/renderer/${definition.family}`;
-  const expectedWorkflowDefinitionKey = `marketing/workflow/${definition.workflowKey}`;
-  const expectedStageDefinitionKey = `marketing/stage/${definition.workflowKey}/${definition.stageKey}`;
-  const versions = [
-    snapshot.catalogVersion,
-    snapshot.workflow.version,
-    snapshot.workflow.definition.version,
-    snapshot.stage.version,
-    snapshot.stage.definition.version,
-    definition.version,
-    definition.definition.version,
-    definition.schema.version,
-    definition.renderer.version,
-  ];
-  if (
-    versions.some((version) => version !== MARKETING_WORKFLOW_CATALOG_VERSION) ||
-    definition.definition.key !== expectedDefinitionKey ||
-    definition.schema.key !== expectedSchemaKey ||
-    definition.renderer.key !== expectedRendererKey ||
-    snapshot.workflow.definition.key !== expectedWorkflowDefinitionKey ||
-    snapshot.stage.definition.key !== expectedStageDefinitionKey ||
-    new Set(snapshot.stage.stepDefinitionKeys).size !== snapshot.stage.stepDefinitionKeys.length
-  ) {
-    return false;
+const deepFreeze = <T>(value: T): T => {
+  if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
+    for (const child of Object.values(value as Readonly<Record<string, unknown>>)) {
+      deepFreeze(child);
+    }
+    Object.freeze(value);
   }
-  if (definition.kind === "step") {
-    return snapshot.stage.stepDefinitionKeys.includes(definition.key);
-  }
-  const expected = new Set(definition.expectedStepDefinitionKeys);
-  const required = new Set(definition.requiredStepDefinitionKeys);
-  const optional = new Set(definition.optionalStepDefinitionKeys);
-  return (
-    expected.size === definition.expectedStepDefinitionKeys.length &&
-    required.size === definition.requiredStepDefinitionKeys.length &&
-    optional.size === definition.optionalStepDefinitionKeys.length &&
-    [...required].every((key) => expected.has(key) && !optional.has(key)) &&
-    [...optional].every((key) => expected.has(key)) &&
-    required.size + optional.size === expected.size
-  );
+  return value;
 };
 
-const revisionKey = (reference: MarketingSourceLineageReference): string =>
+const sha256 = (value: unknown): string =>
+  NodeCrypto.createHash("sha256")
+    .update(JSON.stringify(canonicalJson(value)))
+    .digest("hex");
+
+export interface MarketingArtifactRegistrySnapshotBody {
+  readonly workflow: MarketingWorkflowDefinition;
+  readonly stage: MarketingWorkflowStageDefinition;
+  readonly artifactDefinition: MarketingArtifactDefinition;
+  readonly family: MarketingArtifactFamilyRegistration;
+  readonly renderer: MarketingArtifactRendererRegistration;
+  readonly stageDecisionRule: MarketingStageDecisionRuleRegistration;
+}
+
+export const MarketingArtifactRegistrySnapshotSchema = strict(
+  Schema.Struct({
+    format: Schema.Literal("auldric-marketing-artifact-registry-snapshot-v1"),
+    catalogKey: Schema.Literal(MARKETING_WORKFLOW_CATALOG_KEY),
+    catalogVersion: PositiveInt,
+    manifestSha256: Sha256,
+    artifactDefinitionKey: CatalogKey,
+    artifactDefinitionVersion: PositiveInt,
+    bodySha256: Sha256,
+    body: Schema.Json,
+    authentication: strict(
+      Schema.Struct({
+        scheme: Schema.Literal("registered-membership-sha256-v1"),
+        authenticatedAtWrite: Schema.Literal(true),
+      }),
+    ),
+  }),
+);
+export type MarketingArtifactRegistrySnapshot = typeof MarketingArtifactRegistrySnapshotSchema.Type;
+
+const decodeSnapshot = Schema.decodeUnknownOption(MarketingArtifactRegistrySnapshotSchema, {
+  onExcessProperty: "error",
+});
+
+const bodyForDefinition = (
+  definition: MarketingArtifactDefinition,
+): MarketingArtifactRegistrySnapshotBody => {
+  const workflow = getMarketingWorkflowDefinition(definition.workflowKey, definition.version);
+  const stage = getMarketingWorkflowStageDefinition(
+    definition.workflowKey,
+    definition.stageKey,
+    definition.version,
+  );
+  const family = getMarketingArtifactFamilyRegistration(definition.family, definition.version);
+  const renderer = getMarketingArtifactRendererRegistration(
+    definition.renderer.key,
+    definition.renderer.version,
+  );
+  const stageDecisionRule = getMarketingStageDecisionRuleRegistration(definition.version);
+  if (
+    workflow === undefined ||
+    stage === undefined ||
+    family === undefined ||
+    renderer === undefined ||
+    stageDecisionRule === undefined
+  ) {
+    throw new Error(
+      `Unregistered Marketing snapshot member: ${definition.key}@${definition.version}`,
+    );
+  }
+  const body: MarketingArtifactRegistrySnapshotBody = {
+    workflow,
+    stage,
+    artifactDefinition: definition,
+    family,
+    renderer,
+    stageDecisionRule,
+  };
+  return body;
+};
+
+export const createMarketingArtifactRegistrySnapshot = (
+  definition: MarketingArtifactDefinition,
+): MarketingArtifactRegistrySnapshot => {
+  const registered = getMarketingArtifactDefinition(definition.key, definition.version);
+  if (registered === undefined || !equivalentJson(definition, registered)) {
+    throw new Error(
+      `Cannot snapshot an unregistered Marketing artifact definition: ${definition.key}@${definition.version}`,
+    );
+  }
+  const body = bodyForDefinition(registered);
+  return deepFreeze({
+    format: "auldric-marketing-artifact-registry-snapshot-v1",
+    catalogKey: MARKETING_WORKFLOW_CATALOG_KEY,
+    catalogVersion: registered.version,
+    manifestSha256: MARKETING_WORKFLOW_GOLDEN_MANIFEST_SHA256,
+    artifactDefinitionKey: registered.key,
+    artifactDefinitionVersion: registered.version,
+    bodySha256: sha256(body),
+    body: body as unknown as MarketingCanonicalJson,
+    authentication: {
+      scheme: "registered-membership-sha256-v1",
+      authenticatedAtWrite: true,
+    },
+  });
+};
+
+export type MarketingArtifactSnapshotValidationResult =
+  | {
+      readonly valid: true;
+      readonly snapshot: MarketingArtifactRegistrySnapshot;
+      readonly body: MarketingArtifactRegistrySnapshotBody;
+    }
+  | { readonly valid: false; readonly reason: string };
+
+export const validateMarketingArtifactRegistrySnapshot = (
+  input: unknown,
+  options: {
+    readonly mode?: "write-current" | "historical-read";
+    /** Compatibility fixture only affects read eligibility; it never registers a new version. */
+    readonly activeCatalogVersion?: number;
+  } = {},
+): MarketingArtifactSnapshotValidationResult => {
+  const decoded = decodeSnapshot(input);
+  if (Option.isNone(decoded)) {
+    return { valid: false, reason: "snapshot-envelope-invalid" };
+  }
+  const claimed = decoded.value;
+  const registered = getMarketingArtifactDefinition(
+    claimed.artifactDefinitionKey,
+    claimed.artifactDefinitionVersion,
+  );
+  if (registered === undefined) {
+    return { valid: false, reason: "snapshot-definition-unregistered" };
+  }
+  const expected = createMarketingArtifactRegistrySnapshot(registered);
+  if (!equivalentJson(claimed, expected)) {
+    return { valid: false, reason: "snapshot-registry-authentication-failed" };
+  }
+  const activeCatalogVersion = options.activeCatalogVersion ?? MARKETING_WORKFLOW_CATALOG_VERSION;
+  if (claimed.catalogVersion > activeCatalogVersion) {
+    return { valid: false, reason: "snapshot-from-future-catalog" };
+  }
+  if (
+    (options.mode ?? "write-current") === "write-current" &&
+    claimed.catalogVersion !== MARKETING_WORKFLOW_CATALOG_VERSION
+  ) {
+    return { valid: false, reason: "snapshot-not-active-for-write" };
+  }
+  return { valid: true, snapshot: expected, body: bodyForDefinition(registered) };
+};
+
+export const MarketingArtifactDecision = strict(
+  Schema.Struct({
+    key: CatalogKey,
+    headline: TrimmedText(2_000),
+    recommendation: TrimmedText(4_000),
+    rationale: Schema.Array(TrimmedText(2_000)).check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(32),
+    ),
+    evidenceClaimKeys: Schema.Array(CatalogKey).check(Schema.isMaxLength(64)),
+    assumptionKeys: Schema.Array(CatalogKey).check(Schema.isMaxLength(64)),
+    decisionRuleKeys: Schema.Array(CatalogKey).check(Schema.isMaxLength(64)),
+    confidence: Schema.Literals(["low", "medium", "high"]),
+  }),
+);
+export type MarketingArtifactDecision = typeof MarketingArtifactDecision.Type;
+
+export const MarketingArtifactEvidenceClaim = strict(
+  Schema.Struct({
+    key: CatalogKey,
+    claim: TrimmedText(4_000),
+    sources: Schema.Array(MarketingSourceLineageReferenceSchema).check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(32),
+    ),
+    strength: Schema.Literals(["direct", "corroborated", "inferred"]),
+    relation: Schema.Literals(["support", "conflict", "disconfirm"]),
+    confidence: Schema.Literals(["low", "medium", "high"]),
+    affectedFieldPaths: Schema.Array(TrimmedText(500)).check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(64),
+    ),
+    counterEvidenceClaimKeys: Schema.Array(CatalogKey).check(Schema.isMaxLength(32)),
+  }),
+);
+export type MarketingArtifactEvidenceClaim = typeof MarketingArtifactEvidenceClaim.Type;
+
+export const MarketingArtifactAssumption = strict(
+  Schema.Struct({
+    key: CatalogKey,
+    statement: TrimmedText(4_000),
+    basis: TrimmedText(4_000),
+    confidence: Schema.Literals(["low", "medium", "high"]),
+    validationActionKey: Schema.optionalKey(CatalogKey),
+    affectedFieldPaths: Schema.Array(TrimmedText(500)).check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(64),
+    ),
+  }),
+);
+export type MarketingArtifactAssumption = typeof MarketingArtifactAssumption.Type;
+
+export const MarketingArtifactDependency = strict(
+  Schema.Struct({
+    key: CatalogKey,
+    fromKey: CatalogKey,
+    toKey: CatalogKey,
+    kind: Schema.Literals(["requires", "blocks", "informs", "conflicts-with", "rolls-up-to"]),
+    critical: Schema.Boolean,
+    rationale: TrimmedText(4_000),
+  }),
+);
+export type MarketingArtifactDependency = typeof MarketingArtifactDependency.Type;
+
+export const MarketingArtifactCalculation = strict(
+  Schema.Struct({
+    key: CatalogKey,
+    formula: strict(Schema.Struct({ key: CatalogKey, version: PositiveInt })),
+    inputs: Schema.Array(
+      strict(
+        Schema.Struct({
+          key: CatalogKey,
+          label: TrimmedText(500),
+          value: MarketingArtifactTypedValue,
+          evidenceClaimKeys: Schema.Array(CatalogKey).check(Schema.isMaxLength(32)),
+          assumptionKey: Schema.optionalKey(CatalogKey),
+        }),
+      ),
+    ).check(Schema.isMinLength(1), Schema.isMaxLength(64)),
+    result: MarketingArtifactTypedValue,
+    evidenceClaimKeys: Schema.Array(CatalogKey).check(Schema.isMaxLength(64)),
+    assumptionKeys: Schema.Array(CatalogKey).check(Schema.isMaxLength(64)),
+    evaluation: Schema.Literal("declared-result-requires-review"),
+  }),
+);
+export type MarketingArtifactCalculation = typeof MarketingArtifactCalculation.Type;
+
+export const MarketingArtifactDecisionRule = strict(
+  Schema.Struct({
+    key: CatalogKey,
+    rule: strict(Schema.Struct({ key: CatalogKey, version: PositiveInt })),
+    label: TrimmedText(500),
+    conditions: Schema.Array(
+      strict(
+        Schema.Struct({
+          fieldPath: TrimmedText(500),
+          operator: Schema.Literals(["eq", "neq", "gt", "gte", "lt", "lte", "in", "exists"]),
+          value: Schema.optionalKey(
+            Schema.Union([MarketingArtifactTypedValue, Schema.Array(MarketingArtifactTypedValue)]),
+          ),
+        }).check(
+          Schema.makeFilter(({ operator, value }) => {
+            if (operator === "exists") {
+              return value === undefined
+                ? undefined
+                : "An existence rule condition cannot carry a comparison value.";
+            }
+            return value === undefined
+              ? "A comparison rule condition requires a value."
+              : undefined;
+          }),
+        ),
+      ),
+    ).check(Schema.isMinLength(1), Schema.isMaxLength(32)),
+    outcome: TrimmedText(4_000),
+    rationale: TrimmedText(4_000),
+    provenance: Schema.Literals(["source-derived", "auldric-policy", "team-approved"]),
+    evidenceClaimKeys: Schema.Array(CatalogKey).check(Schema.isMaxLength(64)),
+  }),
+);
+export type MarketingArtifactDecisionRule = typeof MarketingArtifactDecisionRule.Type;
+
+export const MarketingArtifactRisk = strict(
+  Schema.Struct({
+    key: CatalogKey,
+    statement: TrimmedText(4_000),
+    likelihood: Schema.Literals(["low", "medium", "high"]),
+    impact: Schema.Literals(["low", "medium", "high", "critical"]),
+    trigger: Schema.optionalKey(TrimmedText(2_000)),
+    mitigation: Schema.optionalKey(TrimmedText(4_000)),
+    evidenceClaimKeys: Schema.Array(CatalogKey).check(Schema.isMaxLength(64)),
+  }),
+);
+export type MarketingArtifactRisk = typeof MarketingArtifactRisk.Type;
+
+export const MarketingArtifactMissingInput = strict(
+  Schema.Struct({
+    key: CatalogKey,
+    description: TrimmedText(4_000),
+    blocking: Schema.Boolean,
+    affectedFieldPaths: Schema.Array(TrimmedText(500)).check(Schema.isMaxLength(64)),
+    resolutionActionKey: Schema.optionalKey(CatalogKey),
+  }),
+);
+export type MarketingArtifactMissingInput = typeof MarketingArtifactMissingInput.Type;
+
+export const MarketingArtifactNextAction = strict(
+  Schema.Struct({
+    key: CatalogKey,
+    action: TrimmedText(4_000),
+    owner: strict(
+      Schema.Struct({
+        key: CatalogKey,
+        label: TrimmedText(500),
+        kind: Schema.Literals(["person", "team", "role", "auldric"]),
+      }),
+    ),
+    output: TrimmedText(2_000),
+    completionPoint: TrimmedText(2_000),
+    successSignal: TrimmedText(2_000),
+    dependencyKeys: Schema.Array(CatalogKey).check(Schema.isMaxLength(64)),
+  }),
+);
+export type MarketingArtifactNextAction = typeof MarketingArtifactNextAction.Type;
+
+export const MarketingArtifactContentReadinessState = Schema.Literals([
+  "missing",
+  "invalid",
+  "blocked",
+  "needs-sources",
+  "partial",
+  "ready",
+]);
+export type MarketingArtifactContentReadinessState =
+  typeof MarketingArtifactContentReadinessState.Type;
+
+export const MarketingArtifactFreshnessState = Schema.Literals(["unknown", "current", "stale"]);
+export type MarketingArtifactFreshnessState = typeof MarketingArtifactFreshnessState.Type;
+
+export const MarketingArtifactReviewState = Schema.Literals([
+  "unreviewed",
+  "changes-requested",
+  "accepted",
+]);
+export type MarketingArtifactReviewState = typeof MarketingArtifactReviewState.Type;
+
+const RollupTarget = strict(
+  Schema.Struct({
+    artifactId: MarketingArtifactId,
+    revision: MarketingCanonicalRevisionReferenceSchema,
+  }),
+);
+
+export const MarketingStepArtifactRollupEntry = strict(
+  Schema.Struct({
+    stepDefinitionKey: CatalogKey,
+    requirement: Schema.Literals(["required", "optional"]),
+    artifact: Schema.optionalKey(RollupTarget),
+    contentReadiness: MarketingArtifactContentReadinessState,
+    freshness: MarketingArtifactFreshnessState,
+    review: MarketingArtifactReviewState,
+  }).check(
+    Schema.makeFilter(({ artifact, contentReadiness, freshness, review }) => {
+      if (artifact === undefined) {
+        return contentReadiness === "missing" && freshness === "unknown" && review === "unreviewed"
+          ? undefined
+          : "A missing child must use the canonical missing/unknown/unreviewed axes.";
+      }
+      return contentReadiness === "missing"
+        ? "A present child cannot claim missing content readiness."
+        : undefined;
+    }),
+  ),
+);
+export type MarketingStepArtifactRollupEntry = typeof MarketingStepArtifactRollupEntry.Type;
+
+export const MarketingStageDecisionState = Schema.Literals([
+  "incomplete",
+  "blocked",
+  "needs-sources",
+  "partial",
+  "freshness-pending",
+  "stale",
+  "ready-for-review",
+  "decision-ready",
+]);
+export type MarketingStageDecisionState = typeof MarketingStageDecisionState.Type;
+
+export const MarketingStageDecisionProjection = strict(
+  Schema.Struct({
+    kind: Schema.Literal("marketing-stage-decision"),
+    projectionVersion: Schema.Literal(1),
+    rule: strict(
+      Schema.Struct({
+        key: Schema.Literal("marketing/stage-decision"),
+        version: Schema.Literal(1),
+      }),
+    ),
+    workflowKey: Schema.Literals(["marketing-strategy", "gtm"]),
+    stageKey: CatalogKey,
+    parentArtifactDefinitionKey: CatalogKey,
+    status: MarketingStageDecisionState,
+    complete: Schema.Boolean,
+    requiredChildCount: NonNegativeInt,
+    presentRequiredChildCount: NonNegativeInt,
+    acceptedRequiredReviewCount: NonNegativeInt,
+    entries: Schema.Array(MarketingStepArtifactRollupEntry).check(Schema.isMaxLength(100)),
+  }),
+);
+export type MarketingStageDecisionProjection = typeof MarketingStageDecisionProjection.Type;
+
+export const MarketingWorkflowArtifactPayload = strict(
+  Schema.Struct({
+    kind: Schema.Literal("marketing-workflow-artifact"),
+    payloadVersion: Schema.Literal(1),
+    artifactDefinitionKey: CatalogKey,
+    registrySnapshot: MarketingArtifactRegistrySnapshotSchema,
+    title: TrimmedText(500),
+    summary: TrimmedText(8_000),
+    decisions: Schema.Array(MarketingArtifactDecision).check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(32),
+    ),
+    evidenceClaims: Schema.Array(MarketingArtifactEvidenceClaim).check(Schema.isMaxLength(128)),
+    assumptions: Schema.Array(MarketingArtifactAssumption).check(Schema.isMaxLength(128)),
+    dependencies: Schema.Array(MarketingArtifactDependency).check(Schema.isMaxLength(256)),
+    calculations: Schema.Array(MarketingArtifactCalculation).check(Schema.isMaxLength(128)),
+    decisionRules: Schema.Array(MarketingArtifactDecisionRule).check(Schema.isMaxLength(128)),
+    risks: Schema.Array(MarketingArtifactRisk).check(Schema.isMaxLength(128)),
+    missingInputs: Schema.Array(MarketingArtifactMissingInput).check(Schema.isMaxLength(128)),
+    nextActions: Schema.Array(MarketingArtifactNextAction).check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(128),
+    ),
+    extension: strict(
+      Schema.Struct({
+        schemaKey: CatalogKey,
+        schemaVersion: Schema.Literal(1),
+        records: Schema.Array(MarketingArtifactExtensionRecord).check(
+          Schema.isMinLength(1),
+          Schema.isMaxLength(500),
+        ),
+      }),
+    ),
+    familyPayload: MarketingArtifactFamilyPayload,
+    stepArtifactRollup: Schema.optionalKey(MarketingStageDecisionProjection),
+  }),
+);
+export type MarketingWorkflowArtifactPayload = typeof MarketingWorkflowArtifactPayload.Type;
+
+export type MarketingArtifactValidationIssueCode =
+  | "invalid-payload-envelope"
+  | "registry-snapshot-invalid"
+  | "artifact-definition-mismatch"
+  | "family-payload-mismatch"
+  | "extension-profile-mismatch"
+  | "extension-record-count-invalid"
+  | "duplicate-key"
+  | "duplicate-reference"
+  | "corroboration-invalid"
+  | "reference-missing"
+  | "record-fields-mismatch"
+  | "typed-field-invalid"
+  | "record-claim-unqualified"
+  | "source-lineage-mismatch"
+  | "child-rollup-forbidden"
+  | "parent-rollup-required"
+  | "rollup-mismatch";
+
+export interface MarketingArtifactValidationIssue {
+  readonly code: MarketingArtifactValidationIssueCode;
+  readonly path: string;
+  readonly message: string;
+}
+
+export type MarketingArtifactValidationResult =
+  | {
+      readonly valid: true;
+      readonly payload: MarketingWorkflowArtifactPayload;
+      readonly definition: MarketingArtifactDefinition;
+      readonly snapshot: MarketingArtifactRegistrySnapshot;
+      readonly registryBody: MarketingArtifactRegistrySnapshotBody;
+    }
+  | { readonly valid: false; readonly issues: ReadonlyArray<MarketingArtifactValidationIssue> };
+
+const decodePayload = Schema.decodeUnknownOption(MarketingWorkflowArtifactPayload, {
+  onExcessProperty: "error",
+});
+
+const issue = (
+  code: MarketingArtifactValidationIssueCode,
+  path: string,
+  message: string,
+): MarketingArtifactValidationIssue => ({ code, path, message });
+
+const referenceKey = (reference: MarketingSourceLineageReference): string =>
   `${reference.sourceId}/${reference.revision.revisionId}@${reference.revision.version}`;
 
-const uniqueKeys = (
-  entries: ReadonlyArray<{ readonly key: string }>,
+const uniqueKeySet = <T>(
+  entries: ReadonlyArray<T>,
+  keyOf: (entry: T) => string,
   path: string,
   issues: MarketingArtifactValidationIssue[],
 ): Set<string> => {
   const keys = new Set<string>();
-  entries.forEach(({ key }, index) => {
+  entries.forEach((entry, index) => {
+    const key = keyOf(entry);
     if (keys.has(key)) {
-      issues.push({
-        code: "duplicate-envelope-key",
-        path: `${path}[${index}].key`,
-        message: `The key ${key} is duplicated in ${path}.`,
-      });
+      issues.push(issue("duplicate-key", `${path}[${index}]`, `Duplicate key ${key}.`));
     }
     keys.add(key);
   });
   return keys;
 };
 
-const fieldValueMatches = (
-  value: MarketingArtifactFieldValue,
-  valueType: CatalogMarketingArtifactFieldValueType,
-): boolean => {
-  if (valueType === "number" || valueType === "money" || valueType === "percentage") {
-    return typeof value === "number" && Number.isFinite(value);
-  }
-  if (typeof value !== "string" || value.trim().length === 0) return false;
-  if (valueType === "date") return /^\d{4}-\d{2}-\d{2}(?:T.*Z)?$/u.test(value);
-  return true;
-};
-
-const validateMembers = (
-  payload: MarketingWorkflowArtifactPayload,
-  definition: MarketingArtifactDefinitionSnapshot,
+const validateUniqueReferences = (
+  values: ReadonlyArray<string>,
+  path: string,
   issues: MarketingArtifactValidationIssue[],
 ): void => {
-  const memberKeys = new Set<string>();
-  const assumptionKeys = uniqueKeys(payload.assumptions, "assumptions", issues);
-  const sourceRevisionIds = new Set(
-    payload.sourceCoverage.sources.map(({ source }) => source.revision.revisionId),
+  const seen = new Set<string>();
+  values.forEach((value, index) => {
+    if (seen.has(value)) {
+      issues.push(
+        issue("duplicate-reference", `${path}[${index}]`, `Duplicate reference ${value}.`),
+      );
+    }
+    seen.add(value);
+  });
+};
+
+const requireReferences = (
+  values: ReadonlyArray<string>,
+  known: ReadonlySet<string>,
+  path: string,
+  issues: MarketingArtifactValidationIssue[],
+): void => {
+  validateUniqueReferences(values, path, issues);
+  values.forEach((value, index) => {
+    if (!known.has(value)) {
+      issues.push(issue("reference-missing", `${path}[${index}]`, `Unknown reference ${value}.`));
+    }
+  });
+};
+
+const validateExtension = (
+  payload: MarketingWorkflowArtifactPayload,
+  definition: MarketingArtifactDefinition,
+  evidenceKeys: ReadonlySet<string>,
+  assumptionKeys: ReadonlySet<string>,
+  issues: MarketingArtifactValidationIssue[],
+): Set<string> => {
+  if (
+    payload.extension.schemaKey !== definition.extension.key ||
+    payload.extension.schemaVersion !== definition.extension.version
+  ) {
+    issues.push(
+      issue(
+        "extension-profile-mismatch",
+        "extension",
+        "The extension must use the exact registered per-profile schema.",
+      ),
+    );
+  }
+  if (
+    payload.extension.records.length < definition.extension.minimumRecords ||
+    payload.extension.records.length > definition.extension.maximumRecords
+  ) {
+    issues.push(
+      issue(
+        "extension-record-count-invalid",
+        "extension.records",
+        "The extension record count is outside this profile's registered bounds.",
+      ),
+    );
+  }
+  const recordKeys = uniqueKeySet(
+    payload.extension.records,
+    ({ key }) => key,
+    "extension.records",
+    issues,
   );
-  const expectedFields = new Map(definition.fields.map((field) => [field.key, field]));
-
-  payload.members.forEach((member, memberIndex) => {
-    if (memberKeys.has(member.key)) {
-      issues.push({
-        code: "duplicate-member-key",
-        path: `members[${memberIndex}].key`,
-        message: `The member key ${member.key} is duplicated.`,
-      });
-    }
-    memberKeys.add(member.key);
-    const actualFieldKeys = Object.keys(member.fields).toSorted(compareText);
-    const expectedFieldKeys = [...expectedFields.keys()].toSorted(compareText);
+  const expectedFieldKeys = definition.fields.map(({ key }) => key).toSorted(compareText);
+  payload.extension.records.forEach((record, recordIndex) => {
+    const actualFieldKeys = Object.keys(record.fields).toSorted(compareText);
     if (!equivalentJson(actualFieldKeys, expectedFieldKeys)) {
-      issues.push({
-        code: "member-fields-mismatch",
-        path: `members[${memberIndex}].fields`,
-        message: "The member fields do not exactly match the saved artifact definition snapshot.",
-      });
+      issues.push(
+        issue(
+          "record-fields-mismatch",
+          `extension.records[${recordIndex}].fields`,
+          "Extension fields must exactly match the registered profile.",
+        ),
+      );
     }
-    for (const [key, field] of expectedFields) {
-      const value = member.fields[key];
-      if (value === undefined || !fieldValueMatches(value, field.valueType)) {
-        issues.push({
-          code: "member-field-value-invalid",
-          path: `members[${memberIndex}].fields.${key}`,
-          message: `The value does not satisfy the ${field.valueType} field contract.`,
-        });
+    for (const field of definition.fields) {
+      const validation = validateMarketingArtifactFieldValue(
+        definition.key,
+        field,
+        record.fields[field.key],
+      );
+      if (!validation.valid) {
+        validation.issues.forEach(({ message }) =>
+          issues.push(
+            issue(
+              "typed-field-invalid",
+              `extension.records[${recordIndex}].fields.${field.key}`,
+              message,
+            ),
+          ),
+        );
       }
     }
-    member.evidenceRevisionIds.forEach((revisionId, index) => {
-      if (!sourceRevisionIds.has(revisionId)) {
-        issues.push({
-          code: "member-evidence-reference-missing",
-          path: `members[${memberIndex}].evidenceRevisionIds[${index}]`,
-          message: "The member evidence revision is absent from source coverage.",
-        });
-      }
+    requireReferences(
+      record.evidenceClaimKeys,
+      evidenceKeys,
+      `extension.records[${recordIndex}].evidenceClaimKeys`,
+      issues,
+    );
+    requireReferences(
+      record.assumptionKeys,
+      assumptionKeys,
+      `extension.records[${recordIndex}].assumptionKeys`,
+      issues,
+    );
+    if (record.evidenceClaimKeys.length === 0 && record.assumptionKeys.length === 0) {
+      issues.push(
+        issue(
+          "record-claim-unqualified",
+          `extension.records[${recordIndex}]`,
+          "Every profile record must cite evidence or an explicit assumption.",
+        ),
+      );
+    }
+  });
+  return recordKeys;
+};
+
+const validateFamilyReferences = (
+  payload: MarketingWorkflowArtifactPayload,
+  recordKeys: ReadonlySet<string>,
+  evidenceKeys: ReadonlySet<string>,
+  decisionKeys: ReadonlySet<string>,
+  dependencyKeys: ReadonlySet<string>,
+  calculationKeys: ReadonlySet<string>,
+  ruleKeys: ReadonlySet<string>,
+  actionKeys: ReadonlySet<string>,
+  issues: MarketingArtifactValidationIssue[],
+): void => {
+  const family = payload.familyPayload;
+  if (family.family === "document-brief") {
+    uniqueKeySet(family.sections, ({ key }) => key, "familyPayload.sections", issues);
+    family.sections.forEach((section, index) => {
+      requireReferences(
+        section.evidenceClaimKeys,
+        evidenceKeys,
+        `familyPayload.sections[${index}].evidenceClaimKeys`,
+        issues,
+      );
+      requireReferences(
+        section.decisionKeys,
+        decisionKeys,
+        `familyPayload.sections[${index}].decisionKeys`,
+        issues,
+      );
     });
-    member.assumptionKeys.forEach((key, index) => {
-      if (!assumptionKeys.has(key)) {
-        issues.push({
-          code: "member-assumption-reference-missing",
-          path: `members[${memberIndex}].assumptionKeys[${index}]`,
-          message: "The member assumption key is absent from the artifact envelope.",
-        });
-      }
+    return;
+  }
+  if (family.family === "scorecard") {
+    uniqueKeySet(family.dimensions, ({ key }) => key, "familyPayload.dimensions", issues);
+    family.dimensions.forEach((dimension, index) => {
+      requireReferences(
+        dimension.evidenceClaimKeys,
+        evidenceKeys,
+        `familyPayload.dimensions[${index}].evidenceClaimKeys`,
+        issues,
+      );
+      requireReferences(
+        dimension.nextActionKeys,
+        actionKeys,
+        `familyPayload.dimensions[${index}].nextActionKeys`,
+        issues,
+      );
     });
-    if (member.evidenceRevisionIds.length === 0 && member.assumptionKeys.length === 0) {
-      issues.push({
-        code: "member-claim-unqualified",
-        path: `members[${memberIndex}]`,
-        message: "Every artifact member must cite evidence or an explicit assumption.",
-      });
+    requireReferences(
+      family.calculationKeys,
+      calculationKeys,
+      "familyPayload.calculationKeys",
+      issues,
+    );
+    requireReferences(family.decisionRuleKeys, ruleKeys, "familyPayload.decisionRuleKeys", issues);
+    return;
+  }
+  if (family.family === "dashboard") {
+    const metricKeys = uniqueKeySet(
+      family.metrics,
+      ({ key }) => key,
+      "familyPayload.metrics",
+      issues,
+    );
+    family.metrics.forEach((metric, index) =>
+      requireReferences(
+        metric.evidenceClaimKeys,
+        evidenceKeys,
+        `familyPayload.metrics[${index}].evidenceClaimKeys`,
+        issues,
+      ),
+    );
+    requireReferences(
+      family.calculationKeys,
+      calculationKeys,
+      "familyPayload.calculationKeys",
+      issues,
+    );
+    uniqueKeySet(family.insights, ({ key }) => key, "familyPayload.insights", issues);
+    family.insights.forEach((insight, index) => {
+      requireReferences(
+        insight.metricKeys,
+        metricKeys,
+        `familyPayload.insights[${index}].metricKeys`,
+        issues,
+      );
+      requireReferences(
+        insight.evidenceClaimKeys,
+        evidenceKeys,
+        `familyPayload.insights[${index}].evidenceClaimKeys`,
+        issues,
+      );
+    });
+    return;
+  }
+  if (family.family === "table-matrix") {
+    requireReferences(family.rowKeys, recordKeys, "familyPayload.rowKeys", issues);
+    requireReferences(
+      family.calculationKeys,
+      calculationKeys,
+      "familyPayload.calculationKeys",
+      issues,
+    );
+    if (family.ranking !== undefined) {
+      for (const [rowKey, scoreKey] of Object.entries(family.ranking.scoreKeyByRowKey)) {
+        requireReferences([rowKey], recordKeys, "familyPayload.ranking.rowKey", issues);
+        if (!family.scoreKeys.includes(scoreKey)) {
+          issues.push(
+            issue(
+              "reference-missing",
+              `familyPayload.ranking.scoreKeyByRowKey.${rowKey}`,
+              `Unknown score reference ${scoreKey}.`,
+            ),
+          );
+        }
+      }
     }
+    return;
+  }
+  if (family.family === "canvas") {
+    const zoneKeys = uniqueKeySet(family.zones, ({ key }) => key, "familyPayload.zones", issues);
+    uniqueKeySet(family.nodes, ({ key }) => key, "familyPayload.nodes", issues);
+    family.nodes.forEach((node, index) => {
+      requireReferences([node.zoneKey], zoneKeys, `familyPayload.nodes[${index}].zoneKey`, issues);
+      requireReferences(
+        [node.recordKey],
+        recordKeys,
+        `familyPayload.nodes[${index}].recordKey`,
+        issues,
+      );
+      requireReferences(
+        node.evidenceClaimKeys,
+        evidenceKeys,
+        `familyPayload.nodes[${index}].evidenceClaimKeys`,
+        issues,
+      );
+    });
+    requireReferences(
+      family.dependencyKeys,
+      dependencyKeys,
+      "familyPayload.dependencyKeys",
+      issues,
+    );
+    return;
+  }
+  if (family.family === "plan") {
+    const itemKeys = uniqueKeySet(family.items, ({ key }) => key, "familyPayload.items", issues);
+    family.items.forEach((item, index) => {
+      requireReferences(
+        [item.recordKey],
+        recordKeys,
+        `familyPayload.items[${index}].recordKey`,
+        issues,
+      );
+      if (item.parentKey !== undefined) {
+        requireReferences(
+          [item.parentKey],
+          itemKeys,
+          `familyPayload.items[${index}].parentKey`,
+          issues,
+        );
+      }
+      requireReferences(
+        item.dependencyKeys,
+        dependencyKeys,
+        `familyPayload.items[${index}].dependencyKeys`,
+        issues,
+      );
+      requireReferences(
+        item.decisionRuleKeys,
+        ruleKeys,
+        `familyPayload.items[${index}].decisionRuleKeys`,
+        issues,
+      );
+    });
+    uniqueKeySet(family.milestones, ({ key }) => key, "familyPayload.milestones", issues);
+    family.milestones.forEach((milestone, index) =>
+      requireReferences(
+        milestone.itemKeys,
+        itemKeys,
+        `familyPayload.milestones[${index}].itemKeys`,
+        issues,
+      ),
+    );
+    requireReferences(family.decisionGateKeys, ruleKeys, "familyPayload.decisionGateKeys", issues);
+    return;
+  }
+  uniqueKeySet(family.cards, ({ key }) => key, "familyPayload.cards", issues);
+  family.cards.forEach((card, index) => {
+    requireReferences(
+      [card.recordKey],
+      recordKeys,
+      `familyPayload.cards[${index}].recordKey`,
+      issues,
+    );
+    requireReferences(
+      card.dependencyKeys,
+      dependencyKeys,
+      `familyPayload.cards[${index}].dependencyKeys`,
+      issues,
+    );
+    requireReferences(
+      card.evidenceClaimKeys,
+      evidenceKeys,
+      `familyPayload.cards[${index}].evidenceClaimKeys`,
+      issues,
+    );
   });
 };
 
-const validateSourceCoverage = (
-  payload: MarketingWorkflowArtifactPayload,
-  definition: MarketingArtifactDefinitionSnapshot,
-  canonicalSourceLineage: ReadonlyArray<MarketingSourceLineageReference> | undefined,
-  issues: MarketingArtifactValidationIssue[],
-): void => {
-  const sourceKeys = new Set<string>();
-  payload.sourceCoverage.sources.forEach((coverage, index) => {
-    const key = revisionKey(coverage.source);
-    if (sourceKeys.has(key)) {
-      issues.push({
-        code: "duplicate-source-reference",
-        path: `sourceCoverage.sources[${index}].source`,
-        message: "A source revision may appear only once in artifact source coverage.",
-      });
-    }
-    sourceKeys.add(key);
-    if (!definition.sourceFloor.acceptedCapabilities.includes(coverage.capability)) {
-      issues.push({
-        code: "source-capability-not-accepted",
-        path: `sourceCoverage.sources[${index}].capability`,
-        message: "The source capability is outside this artifact definition's source floor.",
-      });
-    }
-  });
-  if (canonicalSourceLineage !== undefined) {
-    const canonicalKeys = new Set(canonicalSourceLineage.map(revisionKey));
-    if (
-      !equivalentJson(
-        [...sourceKeys].toSorted(compareText),
-        [...canonicalKeys].toSorted(compareText),
-      )
-    ) {
-      issues.push({
-        code: "source-lineage-mismatch",
-        path: "sourceCoverage.sources",
-        message: "Artifact source coverage must exactly match canonical source lineage.",
-      });
-    }
+export interface MarketingChildRollupInput {
+  readonly stepDefinitionKey: string;
+  readonly artifact?: {
+    readonly artifactId: MarketingArtifactId;
+    readonly revision: MarketingCanonicalRevisionReference;
+  };
+  readonly contentReadiness: Exclude<MarketingArtifactContentReadinessState, "missing">;
+  readonly freshness: MarketingArtifactFreshnessState;
+  readonly review: MarketingArtifactReviewState;
+}
+
+export type BuildMarketingStageDecisionResult =
+  | { readonly valid: true; readonly decision: MarketingStageDecisionProjection }
+  | { readonly valid: false; readonly issues: ReadonlyArray<string> };
+
+const stageDecisionStatus = (
+  entries: ReadonlyArray<MarketingStepArtifactRollupEntry>,
+): MarketingStageDecisionState => {
+  const required = entries.filter(({ requirement }) => requirement === "required");
+  const presentOptional = entries.filter(
+    ({ requirement, artifact }) => requirement === "optional" && artifact !== undefined,
+  );
+  if (required.some(({ artifact }) => artifact === undefined)) return "incomplete";
+  if (required.some(({ contentReadiness }) => ["invalid", "blocked"].includes(contentReadiness))) {
+    return "blocked";
   }
+  if (required.some(({ contentReadiness }) => contentReadiness === "needs-sources")) {
+    return "needs-sources";
+  }
+  if (
+    required.some(({ contentReadiness }) => contentReadiness === "partial") ||
+    presentOptional.some(({ contentReadiness }) => contentReadiness !== "ready")
+  ) {
+    return "partial";
+  }
+  if (required.some(({ freshness }) => freshness === "unknown")) return "freshness-pending";
+  if (
+    required.some(({ freshness }) => freshness === "stale") ||
+    presentOptional.some(({ freshness }) => freshness !== "current")
+  ) {
+    return "stale";
+  }
+  if (
+    required.some(({ review }) => review !== "accepted") ||
+    presentOptional.some(({ review }) => review !== "accepted")
+  ) {
+    return "ready-for-review";
+  }
+  return "decision-ready";
+};
+
+export const buildMarketingStageDecision = (
+  workflowKey: MarketingWorkflowKey,
+  stageKey: string,
+  children: ReadonlyArray<MarketingChildRollupInput>,
+): BuildMarketingStageDecisionResult => {
+  const stage = getMarketingWorkflowStageDefinition(workflowKey, stageKey);
+  if (stage === undefined) {
+    return { valid: false, issues: [`Unregistered Marketing stage ${workflowKey}/${stageKey}.`] };
+  }
+  const byKey = new Map<string, MarketingChildRollupInput>();
+  const targetKeys = new Set<string>();
+  const issues: string[] = [];
+  for (const child of children) {
+    if (byKey.has(child.stepDefinitionKey)) {
+      issues.push(`Duplicate child input ${child.stepDefinitionKey}.`);
+    }
+    if (!stage.stepDefinitionKeys.includes(child.stepDefinitionKey)) {
+      issues.push(`Child does not belong to stage ${child.stepDefinitionKey}.`);
+    }
+    if (child.artifact !== undefined) {
+      const target = `${child.artifact.artifactId}/${child.artifact.revision.revisionId}@${child.artifact.revision.version}`;
+      if (targetKeys.has(target)) issues.push(`Duplicate child revision target ${target}.`);
+      targetKeys.add(target);
+    }
+    byKey.set(child.stepDefinitionKey, child);
+  }
+  if (issues.length > 0) return { valid: false, issues: issues.toSorted(compareText) };
+  const entries = stage.stepDefinitionKeys.map(
+    (stepDefinitionKey): MarketingStepArtifactRollupEntry => {
+      const definition = getMarketingArtifactDefinition(stepDefinitionKey);
+      if (definition?.kind !== "step") {
+        throw new Error(`Catalog integrity failure for ${stepDefinitionKey}.`);
+      }
+      const child = byKey.get(stepDefinitionKey);
+      if (child?.artifact === undefined) {
+        return {
+          stepDefinitionKey,
+          requirement: definition.requirement,
+          contentReadiness: "missing",
+          freshness: "unknown",
+          review: "unreviewed",
+        };
+      }
+      return {
+        stepDefinitionKey,
+        requirement: definition.requirement,
+        artifact: child.artifact,
+        contentReadiness: child.contentReadiness,
+        freshness: child.freshness,
+        review: child.review,
+      };
+    },
+  );
+  const required = entries.filter(({ requirement }) => requirement === "required");
+  const presentRequired = required.filter(({ artifact }) => artifact !== undefined);
+  return {
+    valid: true,
+    decision: {
+      kind: "marketing-stage-decision",
+      projectionVersion: 1,
+      rule: { key: "marketing/stage-decision", version: 1 },
+      workflowKey,
+      stageKey,
+      parentArtifactDefinitionKey: stage.parentArtifactDefinitionKey,
+      status: stageDecisionStatus(entries),
+      complete: presentRequired.length === required.length,
+      requiredChildCount: required.length,
+      presentRequiredChildCount: presentRequired.length,
+      acceptedRequiredReviewCount: required.filter(({ review }) => review === "accepted").length,
+      entries,
+    },
+  };
 };
 
 const validateRollup = (
   payload: MarketingWorkflowArtifactPayload,
-  definition: MarketingArtifactDefinitionSnapshot,
+  definition: MarketingArtifactDefinition,
   issues: MarketingArtifactValidationIssue[],
 ): void => {
   if (definition.kind === "step") {
     if (payload.stepArtifactRollup !== undefined) {
-      issues.push({
-        code: "child-rollup-forbidden",
-        path: "stepArtifactRollup",
-        message: "A child artifact cannot carry a parent step rollup.",
-      });
+      issues.push(
+        issue(
+          "child-rollup-forbidden",
+          "stepArtifactRollup",
+          "A child artifact cannot roll up children.",
+        ),
+      );
     }
     return;
   }
   const rollup = payload.stepArtifactRollup;
   if (rollup === undefined) {
-    issues.push({
-      code: "parent-rollup-required",
-      path: "stepArtifactRollup",
-      message: "A parent artifact must carry the complete expected child membership.",
-    });
+    issues.push(
+      issue(
+        "parent-rollup-required",
+        "stepArtifactRollup",
+        "A parent requires an exact stage decision.",
+      ),
+    );
     return;
   }
-  const entriesByKey = new Map<string, MarketingStepArtifactRollupEntry>();
-  const artifactTargets = new Set<string>();
-  rollup.forEach((entry, index) => {
-    if (entriesByKey.has(entry.stepDefinitionKey)) {
-      issues.push({
-        code: "rollup-membership-mismatch",
-        path: `stepArtifactRollup[${index}].stepDefinitionKey`,
-        message: "A child definition appears more than once in the parent rollup.",
-      });
+  const inputs: MarketingChildRollupInput[] = rollup.entries.flatMap((entry) =>
+    entry.artifact === undefined
+      ? []
+      : [
+          {
+            stepDefinitionKey: entry.stepDefinitionKey,
+            artifact: entry.artifact,
+            contentReadiness: entry.contentReadiness as Exclude<
+              MarketingArtifactContentReadinessState,
+              "missing"
+            >,
+            freshness: entry.freshness,
+            review: entry.review,
+          },
+        ],
+  );
+  const expected = buildMarketingStageDecision(definition.workflowKey, definition.stageKey, inputs);
+  if (!expected.valid || !equivalentJson(rollup, expected.decision)) {
+    issues.push(
+      issue(
+        "rollup-mismatch",
+        "stepArtifactRollup",
+        "The parent stage decision must be the exact versioned composite of every registered child axis.",
+      ),
+    );
+  }
+};
+
+const validateEnvelopeReferences = (
+  payload: MarketingWorkflowArtifactPayload,
+  issues: MarketingArtifactValidationIssue[],
+): {
+  readonly evidenceKeys: ReadonlySet<string>;
+  readonly assumptionKeys: ReadonlySet<string>;
+  readonly decisionKeys: ReadonlySet<string>;
+  readonly dependencyKeys: ReadonlySet<string>;
+  readonly calculationKeys: ReadonlySet<string>;
+  readonly ruleKeys: ReadonlySet<string>;
+  readonly actionKeys: ReadonlySet<string>;
+} => {
+  const evidenceKeys = uniqueKeySet(
+    payload.evidenceClaims,
+    ({ key }) => key,
+    "evidenceClaims",
+    issues,
+  );
+  const assumptionKeys = uniqueKeySet(payload.assumptions, ({ key }) => key, "assumptions", issues);
+  const decisionKeys = uniqueKeySet(payload.decisions, ({ key }) => key, "decisions", issues);
+  const dependencyKeys = uniqueKeySet(
+    payload.dependencies,
+    ({ key }) => key,
+    "dependencies",
+    issues,
+  );
+  const calculationKeys = uniqueKeySet(
+    payload.calculations,
+    ({ key }) => key,
+    "calculations",
+    issues,
+  );
+  const ruleKeys = uniqueKeySet(payload.decisionRules, ({ key }) => key, "decisionRules", issues);
+  uniqueKeySet(payload.risks, ({ key }) => key, "risks", issues);
+  uniqueKeySet(payload.missingInputs, ({ key }) => key, "missingInputs", issues);
+  const actionKeys = uniqueKeySet(payload.nextActions, ({ key }) => key, "nextActions", issues);
+
+  payload.evidenceClaims.forEach((claim, index) => {
+    validateUniqueReferences(
+      claim.sources.map(referenceKey),
+      `evidenceClaims[${index}].sources`,
+      issues,
+    );
+    if (claim.strength === "corroborated" && claim.sources.length < 2) {
+      issues.push(
+        issue(
+          "corroboration-invalid",
+          `evidenceClaims[${index}].sources`,
+          "A corroborated claim requires at least two distinct source revisions.",
+        ),
+      );
     }
-    entriesByKey.set(entry.stepDefinitionKey, entry);
-    if (entry.artifact !== undefined) {
-      const target = `${entry.artifact.artifactId}/${entry.artifact.revision.revisionId}`;
-      if (artifactTargets.has(target)) {
-        issues.push({
-          code: "duplicate-rollup-artifact",
-          path: `stepArtifactRollup[${index}].artifact`,
-          message: "One artifact revision cannot satisfy two child definitions.",
-        });
-      }
-      artifactTargets.add(target);
-    }
-    if ((entry.readiness === "missing") !== (entry.artifact === undefined)) {
-      issues.push({
-        code: "rollup-state-mismatch",
-        path: `stepArtifactRollup[${index}]`,
-        message: "Missing rollup state and artifact presence must agree.",
-      });
-    }
-    if (entry.artifact === undefined && entry.hasAcceptedReview) {
-      issues.push({
-        code: "rollup-state-mismatch",
-        path: `stepArtifactRollup[${index}].hasAcceptedReview`,
-        message: "A missing child cannot have an accepted review signal.",
-      });
+    requireReferences(
+      claim.counterEvidenceClaimKeys,
+      evidenceKeys,
+      `evidenceClaims[${index}].counterEvidenceClaimKeys`,
+      issues,
+    );
+  });
+  payload.decisions.forEach((decision, index) => {
+    requireReferences(
+      decision.evidenceClaimKeys,
+      evidenceKeys,
+      `decisions[${index}].evidenceClaimKeys`,
+      issues,
+    );
+    requireReferences(
+      decision.assumptionKeys,
+      assumptionKeys,
+      `decisions[${index}].assumptionKeys`,
+      issues,
+    );
+    requireReferences(
+      decision.decisionRuleKeys,
+      ruleKeys,
+      `decisions[${index}].decisionRuleKeys`,
+      issues,
+    );
+  });
+  payload.assumptions.forEach((assumption, index) => {
+    if (assumption.validationActionKey !== undefined) {
+      requireReferences(
+        [assumption.validationActionKey],
+        actionKeys,
+        `assumptions[${index}].validationActionKey`,
+        issues,
+      );
     }
   });
-  const actualKeys = [...entriesByKey.keys()].toSorted(compareText);
-  const expectedKeys = [...definition.expectedStepDefinitionKeys].toSorted(compareText);
-  if (!equivalentJson(actualKeys, expectedKeys)) {
-    issues.push({
-      code: "rollup-membership-mismatch",
-      path: "stepArtifactRollup",
-      message: "The parent rollup must contain exactly every expected required and optional child.",
+  payload.calculations.forEach((calculation, index) => {
+    uniqueKeySet(calculation.inputs, ({ key }) => key, `calculations[${index}].inputs`, issues);
+    calculation.inputs.forEach((input, inputIndex) => {
+      requireReferences(
+        input.evidenceClaimKeys,
+        evidenceKeys,
+        `calculations[${index}].inputs[${inputIndex}].evidenceClaimKeys`,
+        issues,
+      );
+      if (input.assumptionKey !== undefined) {
+        requireReferences(
+          [input.assumptionKey],
+          assumptionKeys,
+          `calculations[${index}].inputs[${inputIndex}].assumptionKey`,
+          issues,
+        );
+      }
     });
-  }
-  for (const key of definition.expectedStepDefinitionKeys) {
-    const entry = entriesByKey.get(key);
-    if (entry === undefined) continue;
-    const expectedRequirement: MarketingStepRequirement =
-      definition.optionalStepDefinitionKeys.includes(key) ? "optional" : "required";
-    if (entry.requirement !== expectedRequirement) {
-      issues.push({
-        code: "rollup-requirement-mismatch",
-        path: `stepArtifactRollup.${key}.requirement`,
-        message: "The rollup cannot change a child definition's required or optional state.",
-      });
+    requireReferences(
+      calculation.evidenceClaimKeys,
+      evidenceKeys,
+      `calculations[${index}].evidenceClaimKeys`,
+      issues,
+    );
+    requireReferences(
+      calculation.assumptionKeys,
+      assumptionKeys,
+      `calculations[${index}].assumptionKeys`,
+      issues,
+    );
+  });
+  payload.decisionRules.forEach((rule, index) =>
+    requireReferences(
+      rule.evidenceClaimKeys,
+      evidenceKeys,
+      `decisionRules[${index}].evidenceClaimKeys`,
+      issues,
+    ),
+  );
+  payload.risks.forEach((risk, index) =>
+    requireReferences(
+      risk.evidenceClaimKeys,
+      evidenceKeys,
+      `risks[${index}].evidenceClaimKeys`,
+      issues,
+    ),
+  );
+  payload.missingInputs.forEach((missing, index) => {
+    if (missing.resolutionActionKey !== undefined) {
+      requireReferences(
+        [missing.resolutionActionKey],
+        actionKeys,
+        `missingInputs[${index}].resolutionActionKey`,
+        issues,
+      );
     }
-  }
+  });
+  payload.nextActions.forEach((action, index) =>
+    requireReferences(
+      action.dependencyKeys,
+      dependencyKeys,
+      `nextActions[${index}].dependencyKeys`,
+      issues,
+    ),
+  );
+  return {
+    evidenceKeys,
+    assumptionKeys,
+    decisionKeys,
+    dependencyKeys,
+    calculationKeys,
+    ruleKeys,
+    actionKeys,
+  };
 };
 
 export interface ValidateMarketingWorkflowArtifactPayloadOptions {
   readonly mode?: "write-current" | "historical-read";
+  readonly activeCatalogVersion?: number;
   readonly canonicalSourceLineage?: ReadonlyArray<MarketingSourceLineageReference>;
   readonly expectedSchema?: MarketingCanonicalSchemaReference;
   readonly expectedDefinition?: MarketingCanonicalDefinitionReference;
@@ -707,531 +1285,232 @@ export const validateMarketingWorkflowArtifactPayload = (
     return {
       valid: false,
       issues: [
-        {
-          code: "invalid-payload-envelope",
-          path: "$",
-          message:
-            "The artifact does not satisfy the strict versioned Marketing artifact envelope.",
-        },
+        issue(
+          "invalid-payload-envelope",
+          "$",
+          "The artifact does not satisfy the strict versioned Marketing envelope and family payload.",
+        ),
       ],
     };
   }
   const payload = decoded.value;
   const issues: MarketingArtifactValidationIssue[] = [];
-  const savedDefinition = payload.registrySnapshot.artifactDefinition;
-  if (!snapshotIsInternallyConsistent(payload.registrySnapshot)) {
-    issues.push({
-      code: "registry-snapshot-mismatch",
-      path: "registrySnapshot",
-      message: "The saved workflow/stage/artifact/schema/renderer snapshot is inconsistent.",
-    });
+  const snapshotValidation = validateMarketingArtifactRegistrySnapshot(payload.registrySnapshot, {
+    ...(options.mode === undefined ? {} : { mode: options.mode }),
+    ...(options.activeCatalogVersion === undefined
+      ? {}
+      : { activeCatalogVersion: options.activeCatalogVersion }),
+  });
+  if (!snapshotValidation.valid) {
+    return {
+      valid: false,
+      issues: [
+        issue(
+          "registry-snapshot-invalid",
+          "registrySnapshot",
+          `The registry snapshot is not an authenticated registered entry: ${snapshotValidation.reason}.`,
+        ),
+      ],
+    };
   }
-  if (payload.artifactDefinitionKey !== savedDefinition.key) {
-    issues.push({
-      code: "artifact-definition-mismatch",
-      path: "artifactDefinitionKey",
-      message: "The artifact key and saved registry definition do not agree.",
-    });
+  const snapshot = snapshotValidation.snapshot;
+  const registryBody = snapshotValidation.body;
+  const definition = registryBody.artifactDefinition;
+  if (payload.artifactDefinitionKey !== definition.key) {
+    issues.push(
+      issue(
+        "artifact-definition-mismatch",
+        "artifactDefinitionKey",
+        "The payload and authenticated definition keys differ.",
+      ),
+    );
   }
   if (
     options.expectedSchema !== undefined &&
-    !equivalentJson(options.expectedSchema, savedDefinition.schema)
+    !equivalentJson(options.expectedSchema, definition.schema)
   ) {
-    issues.push({
-      code: "artifact-definition-mismatch",
-      path: "registrySnapshot.artifactDefinition.schema",
-      message: "The saved schema does not match the canonical write context.",
-    });
+    issues.push(
+      issue(
+        "artifact-definition-mismatch",
+        "registrySnapshot.body.artifactDefinition.schema",
+        "The registered schema differs from the canonical write context.",
+      ),
+    );
   }
   if (
     options.expectedDefinition !== undefined &&
-    !equivalentJson(options.expectedDefinition, savedDefinition.definition)
+    !equivalentJson(options.expectedDefinition, definition.definition)
   ) {
-    issues.push({
-      code: "artifact-definition-mismatch",
-      path: "registrySnapshot.artifactDefinition.definition",
-      message: "The saved definition does not match the canonical write context.",
-    });
-  }
-  if ((options.mode ?? "write-current") === "write-current") {
-    const currentDefinition = getMarketingArtifactDefinition(payload.artifactDefinitionKey);
-    if (currentDefinition === undefined) {
-      issues.push({
-        code: "artifact-definition-unregistered",
-        path: "artifactDefinitionKey",
-        message: "The artifact definition is not registered in the active catalog.",
-      });
-    } else if (
-      !equivalentJson(
-        payload.registrySnapshot,
-        createMarketingArtifactRegistrySnapshot(currentDefinition),
-      )
-    ) {
-      issues.push({
-        code: "registry-snapshot-mismatch",
-        path: "registrySnapshot",
-        message: "New writes must save the exact active registry/schema/renderer/rule snapshot.",
-      });
-    }
+    issues.push(
+      issue(
+        "artifact-definition-mismatch",
+        "registrySnapshot.body.artifactDefinition.definition",
+        "The registered definition differs from the canonical write context.",
+      ),
+    );
   }
   if (
-    payload.registrySnapshot.workflow.key !== savedDefinition.workflowKey ||
-    payload.registrySnapshot.stage.workflowKey !== savedDefinition.workflowKey ||
-    payload.registrySnapshot.stage.key !== savedDefinition.stageKey ||
-    payload.registrySnapshot.stage.parentArtifactDefinitionKey !==
-      (savedDefinition.kind === "parent"
-        ? savedDefinition.key
-        : savedDefinition.parentArtifactDefinitionKey) ||
-    (savedDefinition.kind === "parent" &&
-      !equivalentJson(
-        payload.registrySnapshot.stage.stepDefinitionKeys,
-        savedDefinition.expectedStepDefinitionKeys,
-      )) ||
-    (savedDefinition.kind === "step" &&
-      !payload.registrySnapshot.stage.stepDefinitionKeys.includes(savedDefinition.key))
+    payload.familyPayload.family !== definition.family ||
+    !marketingArtifactFamilyPayloadMatches(definition.family, payload.familyPayload)
   ) {
-    issues.push({
-      code: "artifact-definition-mismatch",
-      path: "registrySnapshot",
-      message: "The workflow, stage, parent, and artifact snapshots do not form one hierarchy.",
-    });
+    issues.push(
+      issue(
+        "family-payload-mismatch",
+        "familyPayload",
+        "The family payload must match the exact registered profile family.",
+      ),
+    );
   }
-  uniqueKeys(payload.risks, "risks", issues);
-  uniqueKeys(payload.missingInputs, "missingInputs", issues);
-  uniqueKeys(payload.nextActions, "nextActions", issues);
-  validateSourceCoverage(payload, savedDefinition, options.canonicalSourceLineage, issues);
-  validateMembers(payload, savedDefinition, issues);
-  validateRollup(payload, savedDefinition, issues);
+  const references = validateEnvelopeReferences(payload, issues);
+  const recordKeys = validateExtension(
+    payload,
+    definition,
+    references.evidenceKeys,
+    references.assumptionKeys,
+    issues,
+  );
+  validateFamilyReferences(
+    payload,
+    recordKeys,
+    references.evidenceKeys,
+    references.decisionKeys,
+    references.dependencyKeys,
+    references.calculationKeys,
+    references.ruleKeys,
+    references.actionKeys,
+    issues,
+  );
+  const payloadSourceKeys = new Set(
+    payload.evidenceClaims.flatMap(({ sources }) => sources.map(referenceKey)),
+  );
+  if (options.canonicalSourceLineage !== undefined) {
+    const canonicalKeys = options.canonicalSourceLineage.map(referenceKey);
+    if (
+      new Set(canonicalKeys).size !== canonicalKeys.length ||
+      !equivalentJson(
+        [...payloadSourceKeys].toSorted(compareText),
+        [...new Set(canonicalKeys)].toSorted(compareText),
+      )
+    ) {
+      issues.push(
+        issue(
+          "source-lineage-mismatch",
+          "evidenceClaims",
+          "Evidence sources must exactly match unique canonical source-lineage edges.",
+        ),
+      );
+    }
+  }
+  validateRollup(payload, definition, issues);
   if (issues.length > 0) {
     return {
       valid: false,
       issues: issues.toSorted(
-        (left, right) =>
-          compareText(left.path, right.path) ||
-          compareText(left.code, right.code) ||
-          compareText(left.message, right.message),
+        (left, right) => compareText(left.path, right.path) || compareText(left.code, right.code),
       ),
     };
   }
-  return { valid: true, payload, definition: savedDefinition };
+  return { valid: true, payload, definition, snapshot, registryBody };
 };
 
-export const MarketingArtifactReadinessStatus = Schema.Literals([
-  "invalid",
-  "needs-sources",
-  "stale",
-  "blocked",
-  "partial",
-  "ready-for-review",
-  "decision-ready",
-]);
-export type MarketingArtifactReadinessStatus = typeof MarketingArtifactReadinessStatus.Type;
-
-export interface MarketingArtifactReadiness {
-  readonly status: MarketingArtifactReadinessStatus;
+export interface MarketingArtifactContentReadinessProjection {
+  readonly kind: "marketing-artifact-content-readiness";
+  readonly projectionVersion: 1;
+  readonly state: Exclude<MarketingArtifactContentReadinessState, "missing">;
   readonly reasons: ReadonlyArray<string>;
-  readonly acceptedSourceCount: number;
-  readonly currentSourceCount: number;
-  readonly requiredChildCount: number;
-  readonly presentRequiredChildCount: number;
-  readonly acceptedReviewCount: number;
+  readonly distinctSourceRevisionCount: number;
+  readonly directEvidenceClaimCount: number;
+  readonly corroboratedEvidenceClaimCount: number;
 }
 
-const readinessFromValidPayload = (
-  payload: MarketingWorkflowArtifactPayload,
-  definition: MarketingArtifactDefinitionSnapshot,
-): MarketingArtifactReadiness => {
-  const acceptedSourceCount = payload.sourceCoverage.sources.length;
-  const currentSourceCount = payload.sourceCoverage.sources.filter(
-    ({ freshness }) => freshness === "current",
-  ).length;
-  const base = {
-    acceptedSourceCount,
-    currentSourceCount,
-    requiredChildCount: 0,
-    presentRequiredChildCount: 0,
-    acceptedReviewCount: 0,
-  };
-  if (acceptedSourceCount < definition.sourceFloor.minimumAcceptedSources) {
-    return { ...base, status: "needs-sources", reasons: ["source floor is not met"] };
-  }
-  if (currentSourceCount < definition.sourceFloor.minimumCurrentSources) {
-    return { ...base, status: "stale", reasons: ["current-source floor is not met"] };
-  }
-  if (
-    acceptedSourceCount > 0 &&
-    currentSourceCount === 0 &&
-    payload.sourceCoverage.sources.some(({ freshness }) => freshness === "stale")
-  ) {
-    return { ...base, status: "stale", reasons: ["all covered sources are stale"] };
-  }
-  if (payload.missingInputs.some(({ blocking }) => blocking)) {
-    return { ...base, status: "blocked", reasons: ["a required input is blocked"] };
-  }
-  if (definition.kind === "parent") {
-    const rollup = payload.stepArtifactRollup ?? [];
-    const required = rollup.filter(({ requirement }) => requirement === "required");
-    const presentOptional = rollup.filter(
-      ({ requirement, artifact }) => requirement === "optional" && artifact !== undefined,
-    );
-    const present = required.filter(({ artifact }) => artifact !== undefined);
-    const reviewed = required.filter(({ hasAcceptedReview }) => hasAcceptedReview);
-    const parentBase = {
-      acceptedSourceCount,
-      currentSourceCount,
-      requiredChildCount: required.length,
-      presentRequiredChildCount: present.length,
-      acceptedReviewCount: reviewed.length,
-    };
-    if (present.length !== definition.requiredStepDefinitionKeys.length) {
-      return {
-        ...parentBase,
-        status: "blocked",
-        reasons: ["required child artifacts are missing"],
-      };
-    }
-    const states = new Set(required.map(({ readiness }) => readiness));
-    if (states.has("invalid") || states.has("blocked")) {
-      return {
-        ...parentBase,
-        status: "blocked",
-        reasons: ["a required child is blocked or invalid"],
-      };
-    }
-    if (states.has("needs-sources")) {
-      return {
-        ...parentBase,
-        status: "needs-sources",
-        reasons: ["a required child needs sources"],
-      };
-    }
-    if (states.has("stale")) {
-      return { ...parentBase, status: "stale", reasons: ["a required child has stale sources"] };
-    }
-    if (
-      states.has("partial") ||
-      presentOptional.some(
-        ({ readiness, hasAcceptedReview }) =>
-          readiness !== "ready-for-review" || !hasAcceptedReview,
-      ) ||
-      payload.assumptions.length > 0 ||
-      payload.sourceCoverage.sources.some(({ freshness }) => freshness === "unknown") ||
-      payload.sourceCoverage.missingRequirements.length > 0 ||
-      payload.missingInputs.length > 0
-    ) {
-      return { ...parentBase, status: "partial", reasons: ["the synthesis remains qualified"] };
-    }
-    if (reviewed.length !== required.length) {
-      return {
-        ...parentBase,
-        status: "ready-for-review",
-        reasons: ["accepted child reviews are incomplete"],
-      };
-    }
-    return { ...parentBase, status: "decision-ready", reasons: [] };
-  }
-  if (
-    payload.assumptions.length > 0 ||
-    payload.sourceCoverage.sources.some(({ freshness }) => freshness === "unknown") ||
-    payload.sourceCoverage.missingRequirements.length > 0 ||
-    payload.missingInputs.length > 0
-  ) {
-    return { ...base, status: "partial", reasons: ["the artifact remains qualified"] };
-  }
-  return { ...base, status: "ready-for-review", reasons: [] };
-};
-
-export const assessMarketingArtifactReadiness = (
+export const assessMarketingArtifactContentReadiness = (
   input: unknown,
   options: ValidateMarketingWorkflowArtifactPayloadOptions = {},
-): MarketingArtifactReadiness => {
+): MarketingArtifactContentReadinessProjection => {
   const validation = validateMarketingWorkflowArtifactPayload(input, options);
   if (!validation.valid) {
     return {
-      status: "invalid",
+      kind: "marketing-artifact-content-readiness",
+      projectionVersion: 1,
+      state: "invalid",
       reasons: validation.issues.map(({ message }) => message),
-      acceptedSourceCount: 0,
-      currentSourceCount: 0,
-      requiredChildCount: 0,
-      presentRequiredChildCount: 0,
-      acceptedReviewCount: 0,
+      distinctSourceRevisionCount: 0,
+      directEvidenceClaimCount: 0,
+      corroboratedEvidenceClaimCount: 0,
     };
   }
-  return readinessFromValidPayload(validation.payload, validation.definition);
-};
-
-export interface MarketingChildRollupInput {
-  readonly stepDefinitionKey: string;
-  readonly artifact?: {
-    readonly artifactId: MarketingArtifactId;
-    readonly revision: MarketingCanonicalRevisionReference;
+  const { payload, definition } = validation;
+  const distinctSourceRevisionCount = new Set(
+    payload.evidenceClaims.flatMap(({ sources }) => sources.map(referenceKey)),
+  ).size;
+  const directEvidenceClaimCount = payload.evidenceClaims.filter(
+    ({ strength }) => strength === "direct",
+  ).length;
+  const corroboratedEvidenceClaimCount = payload.evidenceClaims.filter(
+    ({ strength }) => strength === "corroborated",
+  ).length;
+  const base = {
+    kind: "marketing-artifact-content-readiness" as const,
+    projectionVersion: 1 as const,
+    distinctSourceRevisionCount,
+    directEvidenceClaimCount,
+    corroboratedEvidenceClaimCount,
   };
-  readonly readiness: MarketingChildArtifactReadiness;
-  /** Must be supplied from issue #11's verified review projection in production. */
-  readonly hasAcceptedReview: boolean;
-}
-
-export type MarketingStageRollupStatus =
-  | "incomplete"
-  | "blocked"
-  | "needs-sources"
-  | "stale"
-  | "partial"
-  | "ready-for-review"
-  | "decision-ready";
-
-export interface MarketingStageRollup {
-  readonly workflowKey: CatalogMarketingWorkflowKey;
-  readonly stageKey: string;
-  readonly parentArtifactDefinitionKey: string;
-  readonly status: MarketingStageRollupStatus;
-  readonly complete: boolean;
-  readonly entries: ReadonlyArray<MarketingStepArtifactRollupEntry>;
-}
-
-export type BuildMarketingStageRollupResult =
-  | { readonly valid: true; readonly rollup: MarketingStageRollup }
-  | { readonly valid: false; readonly issues: ReadonlyArray<string> };
-
-const rollupStatus = (
-  entries: ReadonlyArray<MarketingStepArtifactRollupEntry>,
-): MarketingStageRollupStatus => {
-  const required = entries.filter(({ requirement }) => requirement === "required");
-  const presentOptional = entries.filter(
-    ({ requirement, artifact }) => requirement === "optional" && artifact !== undefined,
-  );
-  if (required.some(({ readiness }) => readiness === "missing")) return "incomplete";
-  if (required.some(({ readiness }) => readiness === "invalid" || readiness === "blocked")) {
-    return "blocked";
+  if (payload.missingInputs.some(({ blocking }) => blocking)) {
+    return { ...base, state: "blocked", reasons: ["A required input remains blocked."] };
   }
-  if (required.some(({ readiness }) => readiness === "needs-sources")) return "needs-sources";
-  if (required.some(({ readiness }) => readiness === "stale")) return "stale";
-  if (required.some(({ readiness }) => readiness === "partial")) return "partial";
-  if (required.some(({ hasAcceptedReview }) => !hasAcceptedReview)) return "ready-for-review";
   if (
-    presentOptional.some(
-      ({ readiness, hasAcceptedReview }) => readiness !== "ready-for-review" || !hasAcceptedReview,
-    )
+    distinctSourceRevisionCount < definition.sourceFloor.minimumDistinctSourceRevisions ||
+    directEvidenceClaimCount < definition.sourceFloor.minimumDirectEvidenceClaims ||
+    corroboratedEvidenceClaimCount < definition.sourceFloor.minimumCorroboratedEvidenceClaims
   ) {
-    return "partial";
-  }
-  return "decision-ready";
-};
-
-export const buildMarketingStageRollup = (
-  workflow: CatalogMarketingWorkflowKey,
-  stageKey: string,
-  children: ReadonlyArray<MarketingChildRollupInput>,
-): BuildMarketingStageRollupResult => {
-  const stage = getMarketingWorkflowStageDefinition(workflow, stageKey);
-  if (stage === undefined) {
-    return { valid: false, issues: [`Unregistered Marketing stage: ${workflow}/${stageKey}`] };
-  }
-  const inputByKey = new Map<string, MarketingChildRollupInput>();
-  const issues: string[] = [];
-  for (const child of children) {
-    if (inputByKey.has(child.stepDefinitionKey)) {
-      issues.push(`Duplicate child rollup input: ${child.stepDefinitionKey}`);
-    }
-    if (!stage.stepDefinitionKeys.includes(child.stepDefinitionKey)) {
-      issues.push(`Child does not belong to stage: ${child.stepDefinitionKey}`);
-    }
-    inputByKey.set(child.stepDefinitionKey, child);
-  }
-  if (issues.length > 0) return { valid: false, issues: issues.toSorted(compareText) };
-  const entries = stage.stepDefinitionKeys.map((key): MarketingStepArtifactRollupEntry => {
-    const definition = getMarketingArtifactDefinition(key);
-    if (definition?.kind !== "step") {
-      throw new Error(`Catalog integrity failure for child artifact: ${key}`);
-    }
-    const input = inputByKey.get(key);
-    if (input?.artifact === undefined) {
-      return {
-        stepDefinitionKey: key,
-        requirement: definition.requirement,
-        readiness: "missing",
-        hasAcceptedReview: false,
-      };
-    }
     return {
-      stepDefinitionKey: key,
-      requirement: definition.requirement,
-      artifact: input.artifact,
-      readiness: input.readiness,
-      hasAcceptedReview: input.hasAcceptedReview,
+      ...base,
+      state: "needs-sources",
+      reasons: ["The registered source-coverage floor is not met."],
     };
-  });
-  const status = rollupStatus(entries);
-  return {
-    valid: true,
-    rollup: {
-      workflowKey: workflow,
-      stageKey,
-      parentArtifactDefinitionKey: stage.parentArtifactDefinitionKey,
-      status,
-      complete: !entries.some(
-        ({ requirement, readiness }) => requirement === "required" && readiness === "missing",
-      ),
-      entries,
-    },
-  };
+  }
+  if (payload.assumptions.length > 0 || payload.missingInputs.length > 0) {
+    return { ...base, state: "partial", reasons: ["The content remains explicitly qualified."] };
+  }
+  return { ...base, state: "ready", reasons: [] };
 };
-
-export type MarketingArtifactProjectionKind =
-  | "narrative-brief"
-  | "score-grid"
-  | "metric-dashboard"
-  | "comparison-matrix"
-  | "relationship-canvas"
-  | "sequenced-plan"
-  | "card-portfolio";
-
-export interface MarketingRegisteredArtifactRenderer {
-  readonly reference: MarketingRegisteredRendererReference;
-  readonly family: MarketingArtifactDefinitionSnapshot["family"];
-  readonly projectionKind: MarketingArtifactProjectionKind;
-}
-
-const rendererProjectionByFamily: Readonly<
-  Record<MarketingArtifactDefinitionSnapshot["family"], MarketingArtifactProjectionKind>
-> = {
-  "document-brief": "narrative-brief",
-  scorecard: "score-grid",
-  dashboard: "metric-dashboard",
-  "table-matrix": "comparison-matrix",
-  canvas: "relationship-canvas",
-  plan: "sequenced-plan",
-  portfolio: "card-portfolio",
-};
-
-export const marketingRegisteredArtifactRenderers: ReadonlyArray<MarketingRegisteredArtifactRenderer> =
-  marketingArtifactFamilies.map((family) => {
-    const definition =
-      marketingWorkflowCatalog.steps.find((candidate) => candidate.family === family) ??
-      marketingWorkflowCatalog.parents.find((candidate) => candidate.family === family);
-    if (definition === undefined) throw new Error(`Missing Marketing renderer family: ${family}`);
-    return {
-      reference: definition.renderer,
-      family,
-      projectionKind: rendererProjectionByFamily[family]!,
-    };
-  });
-
-export interface MarketingArtifactViewMember {
-  readonly key: string;
-  readonly title: string;
-  readonly cells: ReadonlyArray<{
-    readonly key: string;
-    readonly label: string;
-    readonly value: MarketingArtifactFieldValue;
-  }>;
-  readonly evidenceCount: number;
-  readonly assumptionCount: number;
-}
 
 export interface MarketingArtifactView {
   readonly renderer: MarketingRegisteredRendererReference;
-  readonly projectionKind: MarketingArtifactProjectionKind;
+  readonly projectionKind: MarketingArtifactFamilyRegistration["projectionKind"];
   readonly artifactDefinitionKey: string;
   readonly definitionVersion: number;
-  readonly workflowKey: CatalogMarketingWorkflowKey;
+  readonly workflowKey: MarketingWorkflowKey;
   readonly stageKey: string;
-  readonly family: MarketingArtifactDefinitionSnapshot["family"];
+  readonly family: MarketingArtifactDefinition["family"];
   readonly title: string;
   readonly summary: string;
-  readonly readiness: MarketingArtifactReadiness;
-  readonly members: ReadonlyArray<MarketingArtifactViewMember>;
-  readonly rollup: ReadonlyArray<MarketingStepArtifactRollupEntry>;
+  readonly contentReadiness: MarketingArtifactContentReadinessProjection;
+  readonly familyPayload: MarketingArtifactFamilyPayloadType;
+  readonly records: ReadonlyArray<MarketingArtifactExtensionRecordType>;
+  readonly stageDecision?: MarketingStageDecisionProjection;
 }
-
-const MarketingArtifactReadinessSchema = Schema.Struct({
-  status: MarketingArtifactReadinessStatus,
-  reasons: Schema.Array(TrimmedText),
-  acceptedSourceCount: NonNegativeInt,
-  currentSourceCount: NonNegativeInt,
-  requiredChildCount: NonNegativeInt,
-  presentRequiredChildCount: NonNegativeInt,
-  acceptedReviewCount: NonNegativeInt,
-});
-
-const MarketingArtifactViewMemberSchema = Schema.Struct({
-  key: CatalogKey,
-  title: TrimmedText,
-  cells: Schema.Array(
-    Schema.Struct({
-      key: CatalogKey,
-      label: TrimmedText,
-      value: MarketingArtifactFieldValue,
-    }),
-  ).check(Schema.isMinLength(1)),
-  evidenceCount: NonNegativeInt,
-  assumptionCount: NonNegativeInt,
-});
-
-export const MarketingArtifactView = Schema.Struct({
-  renderer: MarketingRegisteredRendererReferenceSchema,
-  projectionKind: Schema.Literals([
-    "narrative-brief",
-    "score-grid",
-    "metric-dashboard",
-    "comparison-matrix",
-    "relationship-canvas",
-    "sequenced-plan",
-    "card-portfolio",
-  ]),
-  artifactDefinitionKey: CatalogKey,
-  definitionVersion: PositiveInt,
-  workflowKey: MarketingWorkflowKey,
-  stageKey: CatalogKey,
-  family: MarketingArtifactFamily,
-  title: TrimmedText,
-  summary: TrimmedText,
-  readiness: MarketingArtifactReadinessSchema,
-  members: Schema.Array(MarketingArtifactViewMemberSchema).check(Schema.isMinLength(1)),
-  rollup: Schema.Array(MarketingStepArtifactRollupEntry),
-});
-
-export const MarketingArtifactProjectionPayload = Schema.Struct({
-  kind: Schema.Literal("marketing-artifact-projection"),
-  payloadVersion: Schema.Literal(1),
-  registrySnapshot: MarketingArtifactRegistrySnapshot,
-  view: MarketingArtifactView,
-});
-export type MarketingArtifactProjectionPayload = typeof MarketingArtifactProjectionPayload.Type;
-
-export type ProjectMarketingArtifactViewResult =
-  | { readonly valid: true; readonly view: MarketingArtifactView }
-  | { readonly valid: false; readonly issues: ReadonlyArray<MarketingArtifactValidationIssue> };
 
 export const projectMarketingArtifactView = (
   input: unknown,
-): ProjectMarketingArtifactViewResult => {
-  const validation = validateMarketingWorkflowArtifactPayload(input, { mode: "historical-read" });
+  options: Pick<ValidateMarketingWorkflowArtifactPayloadOptions, "activeCatalogVersion"> = {},
+):
+  | { readonly valid: true; readonly view: MarketingArtifactView }
+  | { readonly valid: false; readonly issues: ReadonlyArray<MarketingArtifactValidationIssue> } => {
+  const validation = validateMarketingWorkflowArtifactPayload(input, {
+    mode: "historical-read",
+    ...(options.activeCatalogVersion === undefined
+      ? {}
+      : { activeCatalogVersion: options.activeCatalogVersion }),
+  });
   if (!validation.valid) return validation;
-  const { payload, definition } = validation;
-  const renderer = marketingRegisteredArtifactRenderers.find(
-    (candidate) =>
-      candidate.family === definition.family &&
-      candidate.reference.key === definition.renderer.key &&
-      candidate.reference.version === definition.renderer.version,
-  );
-  if (renderer === undefined) {
-    return {
-      valid: false,
-      issues: [
-        {
-          code: "artifact-definition-mismatch",
-          path: "registrySnapshot.artifactDefinition.renderer",
-          message: "The saved artifact renderer is not registered for its family and version.",
-        },
-      ],
-    };
-  }
+  const { payload, definition, registryBody } = validation;
   return {
     valid: true,
     view: {
-      renderer: renderer.reference,
-      projectionKind: renderer.projectionKind,
+      renderer: registryBody.renderer.renderer,
+      projectionKind: registryBody.renderer.projectionKind,
       artifactDefinitionKey: definition.key,
       definitionVersion: definition.version,
       workflowKey: definition.workflowKey,
@@ -1239,88 +1518,96 @@ export const projectMarketingArtifactView = (
       family: definition.family,
       title: payload.title,
       summary: payload.summary,
-      readiness: readinessFromValidPayload(payload, definition),
-      members: payload.members.map((member) => ({
-        key: member.key,
-        title: member.title,
-        cells: definition.fields.map((field) => ({
-          key: field.key,
-          label: field.label,
-          value: member.fields[field.key]!,
-        })),
-        evidenceCount: member.evidenceRevisionIds.length,
-        assumptionCount: member.assumptionKeys.length,
-      })),
-      rollup: payload.stepArtifactRollup ?? [],
+      contentReadiness: assessMarketingArtifactContentReadiness(payload, {
+        mode: "historical-read",
+        ...(options.activeCatalogVersion === undefined
+          ? {}
+          : { activeCatalogVersion: options.activeCatalogVersion }),
+      }),
+      familyPayload: payload.familyPayload,
+      records: payload.extension.records,
+      ...(payload.stepArtifactRollup === undefined
+        ? {}
+        : { stageDecision: payload.stepArtifactRollup }),
     },
   };
 };
 
-export type CreateMarketingArtifactProjectionPayloadResult =
-  | { readonly valid: true; readonly payload: MarketingArtifactProjectionPayload }
-  | { readonly valid: false; readonly issues: ReadonlyArray<MarketingArtifactValidationIssue> };
+export const MarketingArtifactProjectionPayload = strict(
+  Schema.Struct({
+    kind: Schema.Literal("marketing-artifact-projection"),
+    payloadVersion: Schema.Literal(1),
+    sourceArtifactDefinitionKey: CatalogKey,
+    sourceArtifactDefinitionVersion: PositiveInt,
+    sourceRegistryBodySha256: Sha256,
+    view: Schema.Json,
+  }),
+);
+export type MarketingArtifactProjectionPayload = typeof MarketingArtifactProjectionPayload.Type;
+
+const decodeProjection = Schema.decodeUnknownOption(MarketingArtifactProjectionPayload, {
+  onExcessProperty: "error",
+});
 
 export const createMarketingArtifactProjectionPayload = (
   input: unknown,
-): CreateMarketingArtifactProjectionPayloadResult => {
-  const payload = decodePayload(input);
-  if (Option.isNone(payload)) {
-    return {
-      valid: false,
-      issues: [
-        {
-          code: "invalid-payload-envelope",
-          path: "$",
-          message: "The source artifact is not a versioned Marketing artifact payload.",
-        },
-      ],
-    };
-  }
-  const projection = projectMarketingArtifactView(payload.value);
-  if (!projection.valid) return projection;
+  options: Pick<ValidateMarketingWorkflowArtifactPayloadOptions, "activeCatalogVersion"> = {},
+):
+  | { readonly valid: true; readonly payload: MarketingArtifactProjectionPayload }
+  | { readonly valid: false; readonly issues: ReadonlyArray<MarketingArtifactValidationIssue> } => {
+  const view = projectMarketingArtifactView(input, options);
+  if (!view.valid) return view;
+  const source = validateMarketingWorkflowArtifactPayload(input, {
+    mode: "historical-read",
+    ...(options.activeCatalogVersion === undefined
+      ? {}
+      : { activeCatalogVersion: options.activeCatalogVersion }),
+  });
+  if (!source.valid) return source;
   return {
     valid: true,
     payload: {
       kind: "marketing-artifact-projection",
       payloadVersion: 1,
-      registrySnapshot: payload.value.registrySnapshot,
-      view: projection.view,
+      sourceArtifactDefinitionKey: source.definition.key,
+      sourceArtifactDefinitionVersion: source.definition.version,
+      sourceRegistryBodySha256: source.snapshot.bodySha256,
+      view: view.view as unknown as MarketingCanonicalJson,
     },
   };
 };
 
-const decodeProjectionPayload = Schema.decodeUnknownOption(MarketingArtifactProjectionPayload, {
-  onExcessProperty: "error",
-});
-
 export const validateMarketingArtifactProjectionPayload = (
   input: unknown,
   sourceArtifactPayload: unknown,
-): CreateMarketingArtifactProjectionPayloadResult => {
-  const decoded = decodeProjectionPayload(input);
+  options: Pick<ValidateMarketingWorkflowArtifactPayloadOptions, "activeCatalogVersion"> = {},
+):
+  | { readonly valid: true; readonly payload: MarketingArtifactProjectionPayload }
+  | { readonly valid: false; readonly issues: ReadonlyArray<MarketingArtifactValidationIssue> } => {
+  const decoded = decodeProjection(input);
   if (Option.isNone(decoded)) {
     return {
       valid: false,
       issues: [
-        {
-          code: "invalid-payload-envelope",
-          path: "$",
-          message: "The saved view does not satisfy the strict Marketing projection envelope.",
-        },
+        issue(
+          "invalid-payload-envelope",
+          "$",
+          "The saved projection does not satisfy its strict versioned envelope.",
+        ),
       ],
     };
   }
-  const expected = createMarketingArtifactProjectionPayload(sourceArtifactPayload);
+  const expected = createMarketingArtifactProjectionPayload(sourceArtifactPayload, options);
   if (!expected.valid) return expected;
   if (!equivalentJson(decoded.value, expected.payload)) {
     return {
       valid: false,
       issues: [
-        {
-          code: "artifact-definition-mismatch",
-          path: "$",
-          message: "The saved view is not the registered projection of its exact source revision.",
-        },
+        issue(
+          "artifact-definition-mismatch",
+          "$",
+          "The saved projection is not the registered projection of its exact source revision.",
+        ),
       ],
     };
   }
@@ -1345,9 +1632,7 @@ export const marketingArtifactRendererReference = (
 
 export type {
   MarketingArtifactDefinition,
-  MarketingArtifactFieldDefinition,
-  MarketingArtifactSourceFloor,
   MarketingParentArtifactDefinition,
   MarketingStepArtifactDefinition,
-  MarketingWorkflowStageDefinition,
+  MarketingStepRequirement,
 };

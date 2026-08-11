@@ -59,9 +59,13 @@
       "types": "./src/workflowCatalog.ts",
       "import": "./src/workflowCatalog.ts"
     },
-    "./workflow-registry": {
-      "types": "./src/workflowRegistry.ts",
-      "import": "./src/workflowRegistry.ts"
+    "./workflow-transaction": {
+      "types": "./src/workflowTransaction.ts",
+      "import": "./src/workflowTransaction.ts"
+    },
+    "./workflow-value": {
+      "types": "./src/workflowValue.ts",
+      "import": "./src/workflowValue.ts"
     },
     "./workspace-store": {
       "types": "./src/workspaceStore.ts",
