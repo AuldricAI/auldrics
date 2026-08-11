@@ -140,6 +140,12 @@ export const MarketingDecisionRevisionReference = Schema.Struct({
 });
 export type MarketingDecisionRevisionReference = typeof MarketingDecisionRevisionReference.Type;
 
+export const MarketingArtifactRevisionReference = Schema.Struct({
+  artifactId: MarketingArtifactId,
+  revision: MarketingCanonicalRevisionReference,
+});
+export type MarketingArtifactRevisionReference = typeof MarketingArtifactRevisionReference.Type;
+
 export const MarketingCanonicalScope = Schema.Struct({
   environmentId: Schema.optionalKey(EnvironmentId),
   workflow: Schema.optionalKey(MarketingCanonicalWorkflowContext),
@@ -203,6 +209,7 @@ export interface MarketingCanonicalRecord extends MarketingCanonicalInventoryIte
   readonly payload: MarketingCanonicalJson;
   readonly facts: ReadonlyArray<MarketingCanonicalProjectionFact>;
   readonly sourceLineage: ReadonlyArray<MarketingSourceLineageReference>;
+  readonly artifactReferences: ReadonlyArray<MarketingArtifactRevisionReference>;
   readonly reviewReferences: ReadonlyArray<MarketingReviewRevisionReference>;
   readonly decisionReferences: ReadonlyArray<MarketingDecisionRevisionReference>;
   readonly projection?: MarketingCanonicalProjectionReference;

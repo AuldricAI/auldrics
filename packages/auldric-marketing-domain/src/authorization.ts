@@ -67,7 +67,7 @@ const canonicalOperationCategory = {
   "edit-plan": "edit",
   "create-artifact": "create",
   "save-artifact-revision": "save",
-  "create-review": "review",
+  "create-review": "save",
   "record-review-revision": "review",
   "create-decision": "approve",
   "record-decision-revision": "approve",

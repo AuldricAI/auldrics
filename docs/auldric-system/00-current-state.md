@@ -32,7 +32,7 @@ machine-verifiable baseline.
   heads and immutable revisions for sources, workflow instances, plans, artifacts, saved outputs,
   reviews, decisions, and next actions, with expected-version conflicts, idempotency, typed lineage,
   registered-view isolation, sealed revision children, workspace-wide canonical claims, canonical
-  read-back, strict organization schema v4 migration, and immutable actor-role snapshots for
+  read-back, strict organization schema v5 migration, and immutable actor-role snapshots for
   canonical writes. Pre-v4 revisions retain the explicit
   `legacy-unrecorded` attribution rather than a fabricated historical role. A lock-consistent
   canonical snapshot export returns all current heads with exporter actor/role attribution; no
@@ -41,6 +41,10 @@ machine-verifiable baseline.
   independent source states, deterministic whole-item budgets, evidence receipts, registered
   source/fact schemas, and explicit accepted-fact transitions over the canonical store. No T3
   production request or prompt path imports it; production Marketing integration remains pending.
+- The issue #11 consequential-audit package boundary: exact artifact-revision subjects, immutable
+  authorship/review/approval receipts, an exhaustive review state policy, fail-closed role checks,
+  safe historical teammate display, and read-back-derived actor/role/time. No production RPC,
+  workflow, or UI consumes it yet.
 - This reviewed Marketing-domain authority and requirements spine.
 
 ## Capability status
@@ -51,7 +55,7 @@ machine-verifiable baseline.
 | Marketing identities and authorization              | #5, #6   | Storage and preparatory fail-closed actor/role composition implemented; upstream sign-off, relay metadata deployment, RPC, and invitation consumers pending |
 | Canonical organization-owned Marketing persistence  | #8       | Store/read-back foundation and role-at-action receipts implemented; UI composition pending                                                                  |
 | Bounded Marketing evidence context                  | #9       | Package core implemented; production request/prompt integration pending                                                                                     |
-| Marketing continuity and immutable provenance       | #7, #11  | Not implemented                                                                                                                                             |
+| Marketing continuity and immutable provenance       | #7, #11  | #11 package boundary implemented; #7 continuity and production consumers pending                                                                            |
 | Day 0, Marketing Strategy, GTM, and typed artifacts | #18, #19 | Not implemented                                                                                                                                             |
 | Approved Marketing-to-Dev brief handoff             | #20      | Not implemented                                                                                                                                             |
 | In-product Marketing UI                             | #13      | Not implemented                                                                                                                                             |

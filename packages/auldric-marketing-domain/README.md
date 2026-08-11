@@ -2,7 +2,8 @@
 
 This package owns the issue #5 identity-routing and physical organization-database foundation, the
 issue #6 role policy, the issue #8 canonical Marketing content store, and the issue #9 bounded
-evidence-context core. It does not authenticate a request and cannot decode or mint a T3 actor.
+evidence-context core, and issue #11 consequential audit policy and receipts. It does not
+authenticate a request and cannot decode or mint a T3 actor.
 
 The server composition root must instantiate `makeOrganizationWorkspaceStore` with an
 `authorize(requestAuthority, requirement)` adapter. `requestAuthority` is generic so the adapter
@@ -45,7 +46,7 @@ The canonical content store persists source, workflow-instance, plan, artifact, 
 review, decision, and next-action heads in the resolved physical organization database. Every write
 requires an expected version and idempotency key, creates an immutable revision, records the acting
 Marketing actor and role-at-action plus typed schema/definition references, normalizes
-source/review/decision revision edges, and returns a database read-back. Registered outputs use
+source/artifact/review/decision revision edges, and returns a database read-back. Registered outputs use
 their own identity and a registry-accepted renderer reference; they cannot target or overwrite an
 artifact head. The schema and renderer registry is injected so issue #8 does not invent issue
 #19's definition catalog. Canonical keys are unique across every object kind in a workspace.
@@ -74,8 +75,8 @@ server-held legacy-recovery grant may promote only its bound active actor when a
 organization has zero approvers; ordinary request authority cannot invoke that recovery.
 
 Each organization database has a hashed physical path and self-identifying schema. Migration is
-strict: an empty database is v0 and advances through v1, v2, v3, and v4; exact older versions
-upgrade transactionally, exact v4 is repeatable, and forward, partial, or unidentified schemas fail
+strict: an empty database is v0 and advances through v1, v2, v3, v4, and v5; exact older versions
+upgrade transactionally, exact v5 is repeatable, and forward, partial, or unidentified schemas fail
 closed.
 The control database similarly upgrades exact v1 memberships to v2 with a non-privileged viewer
 default and exact role-table validation. Pre-v4 canonical revisions receive the explicit
@@ -100,6 +101,20 @@ roots; it is not an inter-process filesystem lock. Operators must never point tw
 processes at the same Auldric state root. Coordinators remain registered for the process lifetime;
 that set is bounded by the server's configured Auldric state roots. They are not evicted because a
 factory has no scoped shutdown signal that could prove every older adapter and lease is gone.
+
+Schema v5 adds exact artifact-revision subjects for consequential audit records. Those references
+have a composite revision foreign key, artifact-kind check, immutable-row triggers, and sealed-child
+inclusion. Migration does not fabricate references or rewrite historical seals.
+
+Issue #11's `makeMarketingAuditService` accepts only opaque request authority, workspace selection,
+canonical IDs and versions, exact artifact and prior-transition references, rationale, source
+lineage, and idempotency. Its state policy derives capacity and before/after state; callers cannot
+provide actor, role, timestamp, or approval attribution. The canonical write revalidates current
+membership and returns the immutable actor/role/time receipt from database read-back. Artifact
+authorship and generic decision provenance are projections of the same #6/#8 canonical records.
+Historical display preserves the opaque actor reference while resolving a current label only from
+an injected member directory; revoked, deleted, or unavailable actors display as a former or
+unavailable teammate. `legacy-unrecorded` history is never approval proof.
 
 The server owns the production request-authority adapter and must revalidate its native session and
 verified actor for every call. Issue #11 owns the full consequential audit model, and issue #19

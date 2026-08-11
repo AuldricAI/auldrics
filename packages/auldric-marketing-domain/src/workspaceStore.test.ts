@@ -244,7 +244,7 @@ describe("organization Marketing workspace store", () => {
             const migrations = database
               .prepare("SELECT COUNT(*) AS count FROM auldric_organization_schema_migrations")
               .get() as unknown as { readonly count: number };
-            assert.equal(migrations.count, 4);
+            assert.equal(migrations.count, 5);
             return databasePath;
           }),
       );
@@ -1146,7 +1146,7 @@ describe("organization Marketing workspace store", () => {
       }),
   );
 
-  it.effect("treats an empty organization database as v0 and repeats exact v4 safely", () =>
+  it.effect("treats an empty organization database as v0 and repeats exact v5 safely", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(now.epochMilliseconds);
       const root = makeRoot();
@@ -1174,7 +1174,7 @@ describe("organization Marketing workspace store", () => {
         .get() as unknown as { readonly count: number };
       organization.close();
       assert.equal(controlMigrations.count, 2);
-      assert.equal(organizationMigrations.count, 4);
+      assert.equal(organizationMigrations.count, 5);
     }),
   );
 

@@ -19,6 +19,14 @@
       "types": "./src/authorization.ts",
       "import": "./src/authorization.ts"
     },
+    "./audit-canonical-registry": {
+      "types": "./src/auditCanonicalRegistry.ts",
+      "import": "./src/auditCanonicalRegistry.ts"
+    },
+    "./audit-service": {
+      "types": "./src/auditService.ts",
+      "import": "./src/auditService.ts"
+    },
     "./canonical": {
       "types": "./src/canonical.ts",
       "import": "./src/canonical.ts"
@@ -46,6 +54,14 @@
     "./evidence-context-service": {
       "types": "./src/evidenceContextService.ts",
       "import": "./src/evidenceContextService.ts"
+    },
+    "./provenance": {
+      "types": "./src/provenance.ts",
+      "import": "./src/provenance.ts"
+    },
+    "./review-policy": {
+      "types": "./src/reviewPolicy.ts",
+      "import": "./src/reviewPolicy.ts"
     },
     "./workspace-store": {
       "types": "./src/workspaceStore.ts",

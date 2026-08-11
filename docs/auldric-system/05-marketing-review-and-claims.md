@@ -11,6 +11,30 @@ an unattributed review or approval.
 T3 continues to own ordinary message authorship, Dev commands, tool approvals, and runtime receipts.
 Auldric does not create a parallel generic command, identity, or execution audit system.
 
+## Implemented package boundary
+
+The Marketing domain now defines one exhaustive review policy:
+
+- an author requests review from `draft` to `in-review`;
+- a reviewer requests changes or completes review from `in-review`;
+- an approver approves or rejects from `reviewed`, and may reopen an approved or rejected subject;
+- roles may hold multiple capacities; the policy does not invent separation-of-duties rules.
+
+Review and approval transitions target one exact immutable artifact revision. They persist through
+the canonical organization store with exact prior-transition and source references, expected
+versions, idempotency, normalized rationale, and schema v5 child seals. Actor, role-at-action, and
+time come only from the authorized canonical database read-back. A revoked identity therefore
+cannot finish a read-then-write operation, and missing identity cannot leave an unattributed
+approval.
+
+Historical records retain only the opaque Marketing actor ID, role-at-action, and immutable time.
+A current teammate label is an injected display projection, not stored identity truth. Revoked,
+deleted, and unavailable actors display as a former or unavailable teammate; a migrated
+`legacy-unrecorded` role remains historical provenance and is never approval proof.
+
+This is a package-level persistence and policy capability. No production Marketing RPC, workflow,
+or UI consumes it yet, and no T3 Dev receipt, coding approval, session, or command path changed.
+
 ## Claims rule
 
 Today, public copy must not claim that this repository ships an Auldric Marketing workspace. After

@@ -46,7 +46,7 @@ import {
 } from "./identity.ts";
 
 const CONTROL_SCHEMA_VERSION = 2;
-const ORGANIZATION_SCHEMA_VERSION = 4;
+const ORGANIZATION_SCHEMA_VERSION = 5;
 const CONTROL_DATABASE_FILENAME = "control.sqlite";
 const ORGANIZATION_DATABASE_FILENAME = "workspace.sqlite";
 const decodeT3ActorIssuer = Schema.decodeUnknownSync(T3ActorIssuer);
@@ -925,6 +925,17 @@ const organizationSchemaV4Columns = {
   ],
 } as const;
 
+const organizationSchemaV5Columns = {
+  ...organizationSchemaV4Columns,
+  auldric_canonical_artifact_revision_references: [
+    "revision_id",
+    "ordinal",
+    "target_object_id",
+    "target_revision_id",
+    "target_version",
+  ],
+} as const;
+
 const organizationSchemaV3Triggers = [
   ...organizationSchemaV2Triggers,
   "auldric_canonical_projection_facts_reject_sealed_insert",
@@ -937,6 +948,14 @@ const organizationSchemaV4Triggers = [
   ...organizationSchemaV3Triggers,
   "auldric_canonical_role_receipts_immutable_delete",
   "auldric_canonical_role_receipts_immutable_update",
+] as const;
+
+const organizationSchemaV5Triggers = [
+  ...organizationSchemaV4Triggers,
+  "auldric_canonical_artifact_references_immutable_delete",
+  "auldric_canonical_artifact_references_immutable_update",
+  "auldric_canonical_artifact_references_reject_non_artifact",
+  "auldric_canonical_artifact_references_reject_sealed_insert",
 ] as const;
 
 interface SqliteSchemaDefinitionRow {
@@ -971,9 +990,10 @@ let expectedOrganizationSchemaDefinitionsV1: ReadonlyArray<SqliteSchemaDefinitio
 let expectedOrganizationSchemaDefinitionsV2: ReadonlyArray<SqliteSchemaDefinitionRow> | undefined;
 let expectedOrganizationSchemaDefinitionsV3: ReadonlyArray<SqliteSchemaDefinitionRow> | undefined;
 let expectedOrganizationSchemaDefinitionsV4: ReadonlyArray<SqliteSchemaDefinitionRow> | undefined;
+let expectedOrganizationSchemaDefinitionsV5: ReadonlyArray<SqliteSchemaDefinitionRow> | undefined;
 
 function getExpectedOrganizationSchemaDefinitions(
-  version: 1 | 2 | 3 | 4,
+  version: 1 | 2 | 3 | 4 | 5,
 ): ReadonlyArray<SqliteSchemaDefinitionRow> {
   const existing =
     version === 1
@@ -982,7 +1002,9 @@ function getExpectedOrganizationSchemaDefinitions(
         ? expectedOrganizationSchemaDefinitionsV2
         : version === 3
           ? expectedOrganizationSchemaDefinitionsV3
-          : expectedOrganizationSchemaDefinitionsV4;
+          : version === 4
+            ? expectedOrganizationSchemaDefinitionsV4
+            : expectedOrganizationSchemaDefinitionsV5;
   if (existing !== undefined) {
     return existing;
   }
@@ -995,8 +1017,11 @@ function getExpectedOrganizationSchemaDefinitions(
     if (version >= 3) {
       createOrganizationSchemaV3Objects(database);
     }
-    if (version === 4) {
+    if (version >= 4) {
       createOrganizationSchemaV4Objects(database);
+    }
+    if (version === 5) {
+      createOrganizationSchemaV5Objects(database);
     }
     const definitions = organizationSchemaDefinitions(database);
     if (version === 1) {
@@ -1005,8 +1030,10 @@ function getExpectedOrganizationSchemaDefinitions(
       expectedOrganizationSchemaDefinitionsV2 = definitions;
     } else if (version === 3) {
       expectedOrganizationSchemaDefinitionsV3 = definitions;
-    } else {
+    } else if (version === 4) {
       expectedOrganizationSchemaDefinitionsV4 = definitions;
+    } else {
+      expectedOrganizationSchemaDefinitionsV5 = definitions;
     }
     return definitions;
   } finally {
@@ -1016,7 +1043,7 @@ function getExpectedOrganizationSchemaDefinitions(
 
 function verifyOrganizationSchemaVersion(
   database: NodeSqlite.DatabaseSync,
-  version: 1 | 2 | 3 | 4,
+  version: 1 | 2 | 3 | 4 | 5,
   columns: Readonly<Record<string, ReadonlyArray<string>>>,
   triggers: ReadonlyArray<string>,
 ): void {
@@ -1106,9 +1133,18 @@ function verifyOrganizationSchemaV3(database: NodeSqlite.DatabaseSync): void {
 function verifyOrganizationSchemaV4(database: NodeSqlite.DatabaseSync): void {
   verifyOrganizationSchemaVersion(
     database,
-    ORGANIZATION_SCHEMA_VERSION,
+    4,
     organizationSchemaV4Columns,
     organizationSchemaV4Triggers,
+  );
+}
+
+function verifyOrganizationSchemaV5(database: NodeSqlite.DatabaseSync): void {
+  verifyOrganizationSchemaVersion(
+    database,
+    ORGANIZATION_SCHEMA_VERSION,
+    organizationSchemaV5Columns,
+    organizationSchemaV5Triggers,
   );
 }
 
@@ -1384,6 +1420,63 @@ function createOrganizationSchemaV4Objects(database: NodeSqlite.DatabaseSync): v
   `);
 }
 
+function createOrganizationSchemaV5Objects(database: NodeSqlite.DatabaseSync): void {
+  database.exec(`
+    CREATE TABLE auldric_canonical_artifact_revision_references (
+      revision_id TEXT NOT NULL REFERENCES auldric_canonical_revisions(revision_id),
+      ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+      target_object_id TEXT NOT NULL,
+      target_revision_id TEXT NOT NULL,
+      target_version INTEGER NOT NULL CHECK (target_version > 0),
+      PRIMARY KEY (revision_id, ordinal),
+      UNIQUE (revision_id, target_revision_id),
+      FOREIGN KEY (target_object_id, target_revision_id, target_version)
+        REFERENCES auldric_canonical_revisions(object_id, revision_id, version)
+    );
+
+    CREATE INDEX auldric_canonical_artifact_reference_target
+      ON auldric_canonical_artifact_revision_references(
+        target_object_id, target_revision_id, target_version
+      );
+
+    CREATE TRIGGER auldric_canonical_artifact_references_reject_non_artifact
+    BEFORE INSERT ON auldric_canonical_artifact_revision_references
+    WHEN NOT EXISTS (
+      SELECT 1
+      FROM auldric_canonical_revisions
+      WHERE object_id = NEW.target_object_id
+        AND revision_id = NEW.target_revision_id
+        AND version = NEW.target_version
+        AND object_kind = 'artifact'
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'canonical artifact reference target must be an artifact revision');
+    END;
+
+    CREATE TRIGGER auldric_canonical_artifact_references_reject_sealed_insert
+    BEFORE INSERT ON auldric_canonical_artifact_revision_references
+    WHEN EXISTS (
+      SELECT 1 FROM auldric_canonical_revision_seals
+      WHERE revision_id = NEW.revision_id
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'sealed canonical revision artifact references cannot be appended');
+    END;
+
+    CREATE TRIGGER auldric_canonical_artifact_references_immutable_update
+    BEFORE UPDATE ON auldric_canonical_artifact_revision_references
+    BEGIN
+      SELECT RAISE(ABORT, 'canonical artifact revision references are immutable');
+    END;
+
+    CREATE TRIGGER auldric_canonical_artifact_references_immutable_delete
+    BEFORE DELETE ON auldric_canonical_artifact_revision_references
+    BEGIN
+      SELECT RAISE(ABORT, 'canonical artifact revision references are immutable');
+    END;
+  `);
+}
+
 function sealReferences(
   database: NodeSqlite.DatabaseSync,
   revisionId: string,
@@ -1522,8 +1615,21 @@ function migrateOrganizationSchemaV3ToV4(database: NodeSqlite.DatabaseSync): voi
       .prepare(
         "INSERT INTO auldric_organization_schema_migrations(version, applied_at) VALUES (?, ?)",
       )
-      .run(ORGANIZATION_SCHEMA_VERSION, "schema-v4-role-at-action");
+      .run(4, "schema-v4-role-at-action");
     verifyOrganizationSchemaV4(database);
+  });
+}
+
+function migrateOrganizationSchemaV4ToV5(database: NodeSqlite.DatabaseSync): void {
+  runTransaction(database, () => {
+    verifyOrganizationSchemaV4(database);
+    createOrganizationSchemaV5Objects(database);
+    database
+      .prepare(
+        "INSERT INTO auldric_organization_schema_migrations(version, applied_at) VALUES (?, ?)",
+      )
+      .run(ORGANIZATION_SCHEMA_VERSION, "schema-v5-artifact-revision-references");
+    verifyOrganizationSchemaV5(database);
   });
 }
 
@@ -1556,8 +1662,20 @@ function migrateManagedOrganizationDatabase(
     versions[2]?.version === 3
   ) {
     migrateOrganizationSchemaV3ToV4(database);
+    versions = database
+      .prepare("SELECT version FROM auldric_organization_schema_migrations ORDER BY version")
+      .all() as unknown as ReadonlyArray<SchemaVersionRow>;
+  }
+  if (
+    versions.length === 4 &&
+    versions[0]?.version === 1 &&
+    versions[1]?.version === 2 &&
+    versions[2]?.version === 3 &&
+    versions[3]?.version === 4
+  ) {
+    migrateOrganizationSchemaV4ToV5(database);
   } else {
-    verifyOrganizationSchemaV4(database);
+    verifyOrganizationSchemaV5(database);
   }
   verifyOrganizationDatabaseIdentity(database, input);
 }

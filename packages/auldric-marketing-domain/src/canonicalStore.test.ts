@@ -357,7 +357,20 @@ function makeStores(
   return { workspaceStore, canonicalStore };
 }
 
+function restoreExactV4Schema(database: NodeSqlite.DatabaseSync): void {
+  database.exec(`
+    DROP TRIGGER auldric_canonical_artifact_references_immutable_delete;
+    DROP TRIGGER auldric_canonical_artifact_references_immutable_update;
+    DROP TRIGGER auldric_canonical_artifact_references_reject_non_artifact;
+    DROP TRIGGER auldric_canonical_artifact_references_reject_sealed_insert;
+    DROP INDEX auldric_canonical_artifact_reference_target;
+    DROP TABLE auldric_canonical_artifact_revision_references;
+    DELETE FROM auldric_organization_schema_migrations WHERE version = 5;
+  `);
+}
+
 function restoreExactV2Schema(database: NodeSqlite.DatabaseSync): void {
+  restoreExactV4Schema(database);
   database.exec(`
     DROP TRIGGER auldric_canonical_role_receipts_immutable_delete;
     DROP TRIGGER auldric_canonical_role_receipts_immutable_update;
@@ -949,6 +962,7 @@ describe("canonical Marketing organization store", () => {
         { version: 2 },
         { version: 3 },
         { version: 4 },
+        { version: 5 },
       ]);
       assert.equal(sealCount.count, 4);
       assert.deepEqual(roleReceipts, {
@@ -1073,6 +1087,305 @@ describe("canonical Marketing organization store", () => {
         })
         .pipe(Effect.flip);
       assert.equal(appendedQuery._tag, "MarketingCanonicalValidationError");
+    }),
+  );
+
+  it.effect("persists exact artifact revision subjects and seals their reference rows", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now.epochMilliseconds);
+      const root = makeRoot();
+      const ownerAuthority = requestAuthority(74);
+      const owner = bootstrapInput(74, ownerAuthority);
+      const stores = makeStores(root);
+      yield* stores.workspaceStore.bootstrap(owner);
+      const firstArtifactId = MarketingArtifactId.make(`mart_${uuid(74)}`);
+      const secondArtifactId = MarketingArtifactId.make(`mart_${uuid(75)}`);
+      const sourceId = MarketingSourceId.make(`msrc_${uuid(76)}`);
+      const firstArtifact = yield* stores.canonicalStore.write({
+        ...baseWrite(ownerAuthority, owner.selection, 74),
+        object: { kind: "artifact", id: firstArtifactId },
+        canonicalKey: MarketingCanonicalKey.make("artifacts/audit-subject-one"),
+        schema: ref("artifact/basic"),
+      });
+      const secondArtifact = yield* stores.canonicalStore.write({
+        ...baseWrite(ownerAuthority, owner.selection, 75),
+        object: { kind: "artifact", id: secondArtifactId },
+        canonicalKey: MarketingCanonicalKey.make("artifacts/audit-subject-two"),
+        schema: ref("artifact/basic"),
+      });
+      const source = yield* stores.canonicalStore.write({
+        ...baseWrite(ownerAuthority, owner.selection, 76),
+        object: { kind: "source", id: sourceId },
+        canonicalKey: MarketingCanonicalKey.make("sources/not-an-artifact-subject"),
+        schema: ref("source/basic"),
+      });
+      const reviewId = MarketingReviewId.make(`mrev_${uuid(77)}`);
+      const subject = {
+        artifactId: firstArtifactId,
+        revision: { revisionId: firstArtifact.revisionId, version: firstArtifact.version },
+      };
+      const review = yield* stores.canonicalStore.write({
+        ...baseWrite(ownerAuthority, owner.selection, 77),
+        object: { kind: "review", id: reviewId },
+        canonicalKey: MarketingCanonicalKey.make("reviews/artifact-subject"),
+        schema: ref("review/basic"),
+        artifactReferences: [subject],
+      });
+      assert.deepEqual(review.artifactReferences, [subject]);
+      assert.deepEqual(
+        (yield* stores.canonicalStore.read({
+          requestAuthority: ownerAuthority,
+          selection: owner.selection,
+          object: review.object,
+        })).artifactReferences,
+        [subject],
+      );
+
+      const databasePath = organizationWorkspaceDatabasePath(root, owner.selection.organizationId);
+      const database = new NodeSqlite.DatabaseSync(databasePath);
+      const insert = database.prepare(
+        `INSERT INTO auldric_canonical_artifact_revision_references(
+           revision_id, ordinal, target_object_id, target_revision_id, target_version
+         ) VALUES (?, ?, ?, ?, ?)`,
+      );
+      assert.throws(() =>
+        insert.run(
+          review.revisionId,
+          1,
+          secondArtifactId,
+          secondArtifact.revisionId,
+          secondArtifact.version,
+        ),
+      );
+      assert.throws(() =>
+        database
+          .prepare(
+            `UPDATE auldric_canonical_artifact_revision_references
+             SET ordinal = 2 WHERE revision_id = ?`,
+          )
+          .run(review.revisionId),
+      );
+      assert.throws(() =>
+        database
+          .prepare(
+            "DELETE FROM auldric_canonical_artifact_revision_references WHERE revision_id = ?",
+          )
+          .run(review.revisionId),
+      );
+
+      database.exec(`
+        BEGIN IMMEDIATE;
+        DROP TRIGGER auldric_canonical_artifact_references_reject_sealed_insert;
+      `);
+      assert.throws(() =>
+        insert.run(review.revisionId, 1, sourceId, source.revisionId, source.version),
+      );
+      database.exec("ROLLBACK;");
+
+      database.exec("DROP TRIGGER auldric_canonical_artifact_references_reject_sealed_insert;");
+      insert.run(
+        review.revisionId,
+        1,
+        secondArtifactId,
+        secondArtifact.revisionId,
+        secondArtifact.version,
+      );
+      database.exec(`
+        CREATE TRIGGER auldric_canonical_artifact_references_reject_sealed_insert
+        BEFORE INSERT ON auldric_canonical_artifact_revision_references
+        WHEN EXISTS (
+          SELECT 1 FROM auldric_canonical_revision_seals
+          WHERE revision_id = NEW.revision_id
+        )
+        BEGIN
+          SELECT RAISE(ABORT, 'sealed canonical revision artifact references cannot be appended');
+        END;
+      `);
+      database.close();
+
+      const tampered = yield* stores.canonicalStore
+        .read({
+          requestAuthority: ownerAuthority,
+          selection: owner.selection,
+          object: review.object,
+        })
+        .pipe(Effect.flip);
+      assert.equal(tampered._tag, "MarketingCanonicalValidationError");
+      if (tampered._tag === "MarketingCanonicalValidationError") {
+        assert.equal(tampered.reason, "invalid_stored_payload");
+      }
+    }),
+  );
+
+  it.effect("migrates exact v4 to v5 without rewriting historical seals", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now.epochMilliseconds);
+      const root = makeRoot();
+      const ownerAuthority = requestAuthority(78);
+      const owner = bootstrapInput(78, ownerAuthority);
+      const stores = makeStores(root);
+      yield* stores.workspaceStore.bootstrap(owner);
+      const written = yield* stores.canonicalStore.write({
+        ...baseWrite(ownerAuthority, owner.selection, 78),
+        object: { kind: "source", id: MarketingSourceId.make(`msrc_${uuid(78)}`) },
+        canonicalKey: MarketingCanonicalKey.make("sources/pre-v5-history"),
+        schema: ref("source/basic"),
+      });
+      const databasePath = organizationWorkspaceDatabasePath(root, owner.selection.organizationId);
+      const v4 = new NodeSqlite.DatabaseSync(databasePath);
+      const before = v4
+        .prepare(
+          `SELECT revision_id AS revisionId, children_sha256 AS childrenSha256,
+                  sealed_at AS sealedAt
+           FROM auldric_canonical_revision_seals ORDER BY revision_id`,
+        )
+        .all();
+      restoreExactV4Schema(v4);
+      v4.close();
+
+      const migrated = yield* makeStores(root).canonicalStore.read({
+        requestAuthority: ownerAuthority,
+        selection: owner.selection,
+        object: written.object,
+      });
+      assert.equal(migrated.revisionId, written.revisionId);
+
+      const v5 = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
+      const after = v5
+        .prepare(
+          `SELECT revision_id AS revisionId, children_sha256 AS childrenSha256,
+                  sealed_at AS sealedAt
+           FROM auldric_canonical_revision_seals ORDER BY revision_id`,
+        )
+        .all();
+      const versions = v5
+        .prepare("SELECT version FROM auldric_organization_schema_migrations ORDER BY version")
+        .all();
+      const artifactReferences = v5
+        .prepare("SELECT COUNT(*) AS count FROM auldric_canonical_artifact_revision_references")
+        .get() as unknown as { readonly count: number };
+      v5.close();
+      assert.deepEqual(after, before);
+      assert.deepEqual(versions, [
+        { version: 1 },
+        { version: 2 },
+        { version: 3 },
+        { version: 4 },
+        { version: 5 },
+      ]);
+      assert.equal(artifactReferences.count, 0);
+    }),
+  );
+
+  it.effect("rejects a partial or definition-spoofed v5 without activating or repairing it", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now.epochMilliseconds);
+      const root = makeRoot();
+      const ownerAuthority = requestAuthority(79);
+      const owner = bootstrapInput(79, ownerAuthority);
+      const stores = makeStores(root);
+      yield* stores.workspaceStore.bootstrap(owner);
+      const databasePath = organizationWorkspaceDatabasePath(root, owner.selection.organizationId);
+      const partial = new NodeSqlite.DatabaseSync(databasePath);
+      restoreExactV4Schema(partial);
+      partial.exec(`
+        CREATE TABLE auldric_canonical_artifact_revision_references (
+          revision_id TEXT NOT NULL,
+          ordinal INTEGER NOT NULL,
+          target_object_id TEXT NOT NULL,
+          target_revision_id TEXT NOT NULL,
+          target_version INTEGER NOT NULL
+        );
+      `);
+      const malformedSql = (
+        partial
+          .prepare(
+            `SELECT sql FROM sqlite_master
+             WHERE name = 'auldric_canonical_artifact_revision_references'`,
+          )
+          .get() as unknown as { readonly sql: string }
+      ).sql;
+      partial.close();
+
+      const failure = yield* makeStores(root)
+        .canonicalStore.listInventory({
+          requestAuthority: ownerAuthority,
+          selection: owner.selection,
+        })
+        .pipe(Effect.flip);
+      assert.equal(failure._tag, "MarketingWorkspaceUnavailableError");
+
+      const inspection = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
+      const versions = inspection
+        .prepare("SELECT version FROM auldric_organization_schema_migrations ORDER BY version")
+        .all();
+      const retainedSql = (
+        inspection
+          .prepare(
+            `SELECT sql FROM sqlite_master
+             WHERE name = 'auldric_canonical_artifact_revision_references'`,
+          )
+          .get() as unknown as { readonly sql: string }
+      ).sql;
+      const v5Triggers = inspection
+        .prepare(
+          `SELECT COUNT(*) AS count FROM sqlite_master
+           WHERE type = 'trigger' AND name LIKE 'auldric_canonical_artifact_references_%'`,
+        )
+        .get() as unknown as { readonly count: number };
+      inspection.close();
+      assert.deepEqual(versions, [{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }]);
+      assert.equal(retainedSql, malformedSql);
+      assert.equal(v5Triggers.count, 0);
+
+      const spoofedRoot = makeRoot();
+      const spoofedAuthority = requestAuthority(80);
+      const spoofedOwner = bootstrapInput(80, spoofedAuthority);
+      yield* makeStores(spoofedRoot).workspaceStore.bootstrap(spoofedOwner);
+      const spoofedPath = organizationWorkspaceDatabasePath(
+        spoofedRoot,
+        spoofedOwner.selection.organizationId,
+      );
+      const spoofed = new NodeSqlite.DatabaseSync(spoofedPath);
+      restoreExactV4Schema(spoofed);
+      spoofed.exec(`
+        CREATE TABLE auldric_canonical_artifact_revision_references (
+          revision_id TEXT NOT NULL,
+          ordinal INTEGER NOT NULL,
+          target_object_id TEXT NOT NULL,
+          target_revision_id TEXT NOT NULL,
+          target_version INTEGER NOT NULL
+        );
+        INSERT INTO auldric_organization_schema_migrations(version, applied_at)
+        VALUES (5, 'spoofed-v5');
+      `);
+      spoofed.close();
+      const spoofedFailure = yield* makeStores(spoofedRoot)
+        .canonicalStore.listInventory({
+          requestAuthority: spoofedAuthority,
+          selection: spoofedOwner.selection,
+        })
+        .pipe(Effect.flip);
+      assert.equal(spoofedFailure._tag, "MarketingWorkspaceUnavailableError");
+      const spoofedInspection = new NodeSqlite.DatabaseSync(spoofedPath, { readOnly: true });
+      const spoofedVersions = spoofedInspection
+        .prepare("SELECT version FROM auldric_organization_schema_migrations ORDER BY version")
+        .all();
+      const spoofedTriggerCount = spoofedInspection
+        .prepare(
+          `SELECT COUNT(*) AS count FROM sqlite_master
+           WHERE type = 'trigger' AND name LIKE 'auldric_canonical_artifact_references_%'`,
+        )
+        .get() as unknown as { readonly count: number };
+      spoofedInspection.close();
+      assert.deepEqual(spoofedVersions, [
+        { version: 1 },
+        { version: 2 },
+        { version: 3 },
+        { version: 4 },
+        { version: 5 },
+      ]);
+      assert.equal(spoofedTriggerCount.count, 0);
     }),
   );
 
@@ -2042,6 +2355,13 @@ describe("canonical Marketing organization store", () => {
       const databasePath = organizationWorkspaceDatabasePath(root, owner.selection.organizationId);
       const database = new NodeSqlite.DatabaseSync(databasePath);
       database.exec(`
+        DROP TRIGGER auldric_canonical_artifact_references_immutable_delete;
+        DROP TRIGGER auldric_canonical_artifact_references_immutable_update;
+        DROP TRIGGER auldric_canonical_artifact_references_reject_non_artifact;
+        DROP TRIGGER auldric_canonical_artifact_references_reject_sealed_insert;
+        DROP INDEX auldric_canonical_artifact_reference_target;
+        DROP TABLE auldric_canonical_artifact_revision_references;
+        DELETE FROM auldric_organization_schema_migrations WHERE version = 5;
         DROP TRIGGER auldric_canonical_role_receipts_immutable_delete;
         DROP TRIGGER auldric_canonical_role_receipts_immutable_update;
         DROP TABLE auldric_canonical_role_receipts;

@@ -7,6 +7,8 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import {
+  type MarketingArtifactRevisionReference,
+  MarketingArtifactRevisionReference as MarketingArtifactRevisionReferenceSchema,
   MarketingCanonicalContentOperation,
   type MarketingCanonicalDefinitionReference,
   MarketingCanonicalDefinitionReference as MarketingCanonicalDefinitionReferenceSchema,
@@ -94,10 +96,12 @@ export interface MarketingCanonicalAuthorizationRequirement {
 export interface MarketingCanonicalRegistryWriteContext {
   readonly object: MarketingCanonicalObjectIdentity;
   readonly canonicalKey: MarketingCanonicalKey;
+  readonly expectedVersion: MarketingExpectedVersion;
   readonly schema: MarketingCanonicalSchemaReference;
   readonly definition?: MarketingCanonicalDefinitionReference;
   readonly scope: MarketingCanonicalScope;
   readonly sourceLineage: ReadonlyArray<MarketingSourceLineageReference>;
+  readonly artifactReferences: ReadonlyArray<MarketingArtifactRevisionReference>;
   readonly reviewReferences: ReadonlyArray<MarketingReviewRevisionReference>;
   readonly decisionReferences: ReadonlyArray<MarketingDecisionRevisionReference>;
   readonly projection?: MarketingCanonicalProjectionReference;
@@ -157,6 +161,7 @@ interface CanonicalWriteFields<RequestAuthority> {
   readonly scope?: MarketingCanonicalScope;
   readonly payload: unknown;
   readonly sourceLineage?: ReadonlyArray<MarketingSourceLineageReference>;
+  readonly artifactReferences?: ReadonlyArray<MarketingArtifactRevisionReference>;
   readonly reviewReferences?: ReadonlyArray<MarketingReviewRevisionReference>;
   readonly decisionReferences?: ReadonlyArray<MarketingDecisionRevisionReference>;
 }
@@ -280,6 +285,14 @@ interface CanonicalReferenceRow {
   readonly targetObjectKind: MarketingCanonicalObjectIdentity["kind"];
 }
 
+interface CanonicalArtifactReferenceRow {
+  readonly ordinal: number;
+  readonly targetObjectId: string;
+  readonly targetRevisionId: string;
+  readonly targetVersion: number;
+  readonly targetObjectKind: MarketingCanonicalObjectIdentity["kind"];
+}
+
 interface CanonicalFactRow {
   readonly factKey: string;
   readonly valueJson: string;
@@ -334,6 +347,10 @@ const decodeSourceReferences = Schema.decodeUnknownSync(
   Schema.Array(MarketingSourceLineageReferenceSchema),
 );
 const decodeSourceReference = Schema.decodeUnknownSync(MarketingSourceLineageReferenceSchema);
+const decodeArtifactReferences = Schema.decodeUnknownSync(
+  Schema.Array(MarketingArtifactRevisionReferenceSchema),
+);
+const decodeArtifactReference = Schema.decodeUnknownSync(MarketingArtifactRevisionReferenceSchema);
 const decodeReviewReferences = Schema.decodeUnknownSync(
   Schema.Array(MarketingReviewRevisionReferenceSchema),
 );
@@ -553,11 +570,30 @@ function readReferences(
     .all(revisionId) as unknown as ReadonlyArray<CanonicalReferenceRow>;
 }
 
+function readArtifactReferences(
+  database: NodeSqlite.DatabaseSync,
+  revisionId: string,
+): ReadonlyArray<CanonicalArtifactReferenceRow> {
+  return database
+    .prepare(
+      `SELECT ar.ordinal,
+              ar.target_object_id AS targetObjectId,
+              ar.target_revision_id AS targetRevisionId,
+              ar.target_version AS targetVersion,
+              target.object_kind AS targetObjectKind
+       FROM auldric_canonical_artifact_revision_references ar
+       JOIN auldric_canonical_objects target ON target.object_id = ar.target_object_id
+       WHERE ar.revision_id = ?
+       ORDER BY ar.ordinal`,
+    )
+    .all(revisionId) as unknown as ReadonlyArray<CanonicalArtifactReferenceRow>;
+}
+
 function readSealReferences(
   database: NodeSqlite.DatabaseSync,
   revisionId: string,
 ): ReadonlyArray<CanonicalSealReference> {
-  return database
+  const canonicalReferences = database
     .prepare(
       `SELECT reference_kind AS referenceKind, ordinal,
               target_object_id AS targetObjectId,
@@ -567,6 +603,17 @@ function readSealReferences(
        WHERE revision_id = ?`,
     )
     .all(revisionId) as unknown as ReadonlyArray<CanonicalSealReference>;
+  const artifactReferences = database
+    .prepare(
+      `SELECT 'artifact' AS referenceKind, ordinal,
+              target_object_id AS targetObjectId,
+              target_revision_id AS targetRevisionId,
+              target_version AS targetVersion
+       FROM auldric_canonical_artifact_revision_references
+       WHERE revision_id = ?`,
+    )
+    .all(revisionId) as unknown as ReadonlyArray<CanonicalSealReference>;
+  return [...canonicalReferences, ...artifactReferences];
 }
 
 function readSealFacts(
@@ -790,6 +837,18 @@ function recordFromRow(
 ): MarketingCanonicalRecord {
   const inventory = inventoryFromRow(database, selection, row);
   const references = readReferences(database, row.revisionId);
+  const artifactReferences = readArtifactReferences(database, row.revisionId).map((reference) => {
+    if (reference.targetObjectKind !== "artifact") {
+      throw validationFailure("invalid_stored_payload", row.revisionId);
+    }
+    return decodeArtifactReference({
+      artifactId: reference.targetObjectId,
+      revision: {
+        revisionId: reference.targetRevisionId,
+        version: reference.targetVersion,
+      },
+    });
+  });
   const sourceLineage = references
     .filter((reference) => reference.referenceKind === "source")
     .map((reference) => {
@@ -838,6 +897,7 @@ function recordFromRow(
     payload: parseStoredJson(row),
     facts: readFacts(database, row.revisionId),
     sourceLineage,
+    artifactReferences,
     reviewReferences,
     decisionReferences,
     ...(projection === undefined ? {} : { projection }),
@@ -909,6 +969,27 @@ function insertReference(
     );
 }
 
+function insertArtifactReference(
+  database: NodeSqlite.DatabaseSync,
+  revisionId: MarketingCanonicalRevisionIdType,
+  ordinal: number,
+  target: MarketingArtifactRevisionReference,
+): void {
+  database
+    .prepare(
+      `INSERT INTO auldric_canonical_artifact_revision_references(
+         revision_id, ordinal, target_object_id, target_revision_id, target_version
+       ) VALUES (?, ?, ?, ?, ?)`,
+    )
+    .run(
+      revisionId,
+      ordinal,
+      target.artifactId,
+      target.revision.revisionId,
+      target.revision.version,
+    );
+}
+
 function assertRevisionTarget(
   database: NodeSqlite.DatabaseSync,
   selection: MarketingWorkspaceSelection,
@@ -935,7 +1016,7 @@ function assertRevisionTarget(
 function assertReference(
   database: NodeSqlite.DatabaseSync,
   selection: MarketingWorkspaceSelection,
-  expectedKind: "source" | "review" | "decision",
+  expectedKind: "source" | "artifact" | "review" | "decision",
   target: { readonly id: string; readonly revision: MarketingCanonicalRevisionReference },
 ): void {
   assertRevisionTarget(database, selection, expectedKind, target);
@@ -1005,6 +1086,7 @@ interface DecodedWrite {
   readonly payload: MarketingCanonicalJson;
   readonly facts: ReadonlyArray<MarketingCanonicalProjectionFact>;
   readonly sourceLineage: ReadonlyArray<MarketingSourceLineageReference>;
+  readonly artifactReferences: ReadonlyArray<MarketingArtifactRevisionReference>;
   readonly reviewReferences: ReadonlyArray<MarketingReviewRevisionReference>;
   readonly decisionReferences: ReadonlyArray<MarketingDecisionRevisionReference>;
   readonly projection?: MarketingCanonicalProjectionReference;
@@ -1032,6 +1114,7 @@ function encodeWriteHash(
         definition: input.definition ?? null,
         scope: input.scope,
         sourceLineage: input.sourceLineage,
+        artifactReferences: input.artifactReferences,
         reviewReferences: input.reviewReferences,
         decisionReferences: input.decisionReferences,
         facts: input.facts,
@@ -1087,6 +1170,9 @@ export function makeMarketingCanonicalStore<RequestAuthority>(
     const sourceLineage = yield* decodeInput("source-lineage", () =>
       decodeSourceReferences(input.sourceLineage ?? []),
     );
+    const artifactReferences = yield* decodeInput("artifact-references", () =>
+      decodeArtifactReferences(input.artifactReferences ?? []),
+    );
     const reviewReferences = yield* decodeInput("review-references", () =>
       decodeReviewReferences(input.reviewReferences ?? []),
     );
@@ -1124,10 +1210,12 @@ export function makeMarketingCanonicalStore<RequestAuthority>(
     const registryContext: MarketingCanonicalRegistryWriteContext = {
       object,
       canonicalKey,
+      expectedVersion,
       schema,
       ...(definition === undefined ? {} : { definition }),
       scope,
       sourceLineage,
+      artifactReferences,
       reviewReferences,
       decisionReferences,
       ...(projection === undefined ? {} : { projection }),
@@ -1175,6 +1263,7 @@ export function makeMarketingCanonicalStore<RequestAuthority>(
       payload,
       facts,
       sourceLineage,
+      artifactReferences,
       reviewReferences,
       decisionReferences,
       ...(projection === undefined ? {} : { projection }),
@@ -1228,10 +1317,12 @@ export function makeMarketingCanonicalStore<RequestAuthority>(
             yield* config.registry.validateRenderer({
               object: input.object,
               canonicalKey: input.canonicalKey,
+              expectedVersion: input.expectedVersion,
               schema: input.schema,
               ...(input.definition === undefined ? {} : { definition: input.definition }),
               scope: input.scope,
               sourceLineage: input.sourceLineage,
+              artifactReferences: input.artifactReferences,
               reviewReferences: input.reviewReferences,
               decisionReferences: input.decisionReferences,
               projection,
@@ -1318,6 +1409,7 @@ export function makeMarketingCanonicalStore<RequestAuthority>(
                 }
 
                 assertNoDuplicateReferences(input.sourceLineage);
+                assertNoDuplicateReferences(input.artifactReferences);
                 assertNoDuplicateReferences(input.reviewReferences);
                 assertNoDuplicateReferences(input.decisionReferences);
                 if (input.scope.workflow !== undefined) {
@@ -1329,6 +1421,12 @@ export function makeMarketingCanonicalStore<RequestAuthority>(
                 for (const reference of input.sourceLineage) {
                   assertReference(database, selection, "source", {
                     id: reference.sourceId,
+                    revision: reference.revision,
+                  });
+                }
+                for (const reference of input.artifactReferences) {
+                  assertReference(database, selection, "artifact", {
+                    id: reference.artifactId,
                     revision: reference.revision,
                   });
                 }
@@ -1435,6 +1533,9 @@ export function makeMarketingCanonicalStore<RequestAuthority>(
                     id: reference.sourceId,
                     revision: reference.revision,
                   }),
+                );
+                input.artifactReferences.forEach((reference, ordinal) =>
+                  insertArtifactReference(database, revisionId, ordinal, reference),
                 );
                 input.reviewReferences.forEach((reference, ordinal) =>
                   insertReference(database, revisionId, "review", ordinal, {
