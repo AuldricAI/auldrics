@@ -322,10 +322,11 @@ function assertTargetContinuity(
   }
   if (input.action === "resubmit") {
     if (
-      input.expectedVersion !== 0 ||
       previous.kind !== "review" ||
       input.previousSubject === undefined ||
-      sameSubject(input.previousSubject, input.subject)
+      sameSubject(input.previousSubject, input.subject) ||
+      previous.reference.reviewId !== input.reviewId ||
+      Number(previous.reference.revision.version) !== Number(input.expectedVersion)
     ) {
       throw auditFailure("invalid_transition", input.action);
     }
@@ -350,7 +351,7 @@ function assertTargetContinuity(
       return;
     case "approve":
     case "reject":
-      if (input.expectedVersion !== 0 || previous.kind !== "review") {
+      if (previous.kind !== "review") {
         throw auditFailure("invalid_transition", input.action);
       }
       return;
@@ -550,6 +551,27 @@ export function makeMarketingAuditService<RequestAuthority>(config: {
       yield* readExactArtifact(input.requestAuthority, input.selection, input.previousSubject);
     }
     const previousPayload = yield* readPriorTransition(input);
+    if (
+      (input.action === "approve" || input.action === "reject") &&
+      Number(input.expectedVersion) > 0
+    ) {
+      yield* Effect.try({
+        try: () => {
+          if (
+            previousPayload === undefined ||
+            !("previousTransition" in previousPayload) ||
+            previousPayload.previousTransition.kind !== "decision" ||
+            previousPayload.previousTransition.reference.decisionId !== input.decisionId ||
+            Number(previousPayload.previousTransition.reference.revision.version) !==
+              Number(input.expectedVersion)
+          ) {
+            throw auditFailure("invalid_transition", input.action);
+          }
+        },
+        catch: (cause) =>
+          isAuditValidationError(cause) ? cause : auditFailure("invalid_transition", input.action),
+      });
+    }
     const beforeState = previousPayload?.afterState ?? "draft";
     const aggregateId =
       previousPayload?.aggregateId ??
@@ -582,6 +604,7 @@ export function makeMarketingAuditService<RequestAuthority>(config: {
           ? [input.subject]
           : [input.previousSubject, input.subject],
       plan: {
+        action: input.action,
         aggregateId,
         expectedAggregateVersion,
         beforeState,

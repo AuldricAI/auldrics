@@ -68,6 +68,7 @@ function context(
 function trustedInitialContext(): MarketingCanonicalRegistryWriteContext {
   const value = context("review", MARKETING_REVIEW_TRANSITION_SCHEMA);
   bindMarketingAuditCanonicalContext(value, {
+    action: "request-review",
     aggregateId,
     expectedAggregateVersion: 0,
     beforeState: "draft",
@@ -210,6 +211,7 @@ describe("Marketing audit canonical schema handler", () => {
         reviewReferences: [reviewReference],
       };
       bindMarketingAuditCanonicalContext(trustedApprovalContext, {
+        action: "approve",
         aggregateId,
         expectedAggregateVersion: 2,
         beforeState: "reviewed",

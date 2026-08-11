@@ -341,6 +341,11 @@ interface MarketingAuditAggregateHeadRow {
   readonly currentArtifactVersion: number;
 }
 
+interface MarketingAuditObjectClaimRow {
+  readonly aggregateId: string;
+  readonly objectId: string;
+}
+
 const decodeCanonicalObjectIdentity = Schema.decodeUnknownSync(
   MarketingCanonicalObjectIdentitySchema,
 );
@@ -1058,6 +1063,58 @@ function marketingAuditSubjectClaim(
     ) as unknown as { readonly aggregateId: string } | undefined;
 }
 
+function marketingAuditObjectClaim(
+  database: NodeSqlite.DatabaseSync,
+  workspaceId: string,
+  object: MarketingAuditCanonicalWritePlan["object"],
+): MarketingAuditObjectClaimRow | undefined {
+  return database
+    .prepare(
+      `SELECT aggregate_id AS aggregateId, object_id AS objectId
+       FROM auldric_marketing_audit_object_claims
+       WHERE workspace_id = ?
+         AND object_kind = ?
+         AND object_id = ?`,
+    )
+    .get(workspaceId, object.kind, object.id) as unknown as
+    | MarketingAuditObjectClaimRow
+    | undefined;
+}
+
+function marketingAuditAggregateObjectClaim(
+  database: NodeSqlite.DatabaseSync,
+  workspaceId: string,
+  aggregateId: string,
+  objectKind: MarketingAuditCanonicalWritePlan["object"]["kind"],
+): MarketingAuditObjectClaimRow | undefined {
+  return database
+    .prepare(
+      `SELECT aggregate_id AS aggregateId, object_id AS objectId
+       FROM auldric_marketing_audit_object_claims
+       WHERE workspace_id = ?
+         AND aggregate_id = ?
+         AND object_kind = ?`,
+    )
+    .get(workspaceId, aggregateId, objectKind) as unknown as
+    | MarketingAuditObjectClaimRow
+    | undefined;
+}
+
+function insertMarketingAuditObjectClaim(
+  database: NodeSqlite.DatabaseSync,
+  selection: MarketingWorkspaceSelection,
+  plan: MarketingAuditCanonicalWritePlan,
+  createdAt: string,
+): void {
+  database
+    .prepare(
+      `INSERT INTO auldric_marketing_audit_object_claims(
+         workspace_id, object_kind, object_id, aggregate_id, created_at
+       ) VALUES (?, ?, ?, ?, ?)`,
+    )
+    .run(selection.workspaceId, plan.object.kind, plan.object.id, plan.aggregateId, createdAt);
+}
+
 function insertMarketingAuditSubjectClaim(
   database: NodeSqlite.DatabaseSync,
   selection: MarketingWorkspaceSelection,
@@ -1090,6 +1147,49 @@ function auditAggregateConflict(
   });
 }
 
+function auditObjectClaimConflict(
+  plan: MarketingAuditCanonicalWritePlan,
+): MarketingCanonicalConflictError {
+  return new MarketingCanonicalConflictError({
+    reason: "audit_object_already_claimed",
+    object: plan.object,
+  });
+}
+
+function assertOrCreateMarketingAuditObjectClaim(
+  database: NodeSqlite.DatabaseSync,
+  selection: MarketingWorkspaceSelection,
+  plan: MarketingAuditCanonicalWritePlan,
+  revision: MarketingCanonicalRevisionReference,
+  createdAt: string,
+): void {
+  const objectClaim = marketingAuditObjectClaim(database, selection.workspaceId, plan.object);
+  const aggregateClaim = marketingAuditAggregateObjectClaim(
+    database,
+    selection.workspaceId,
+    plan.aggregateId,
+    plan.object.kind,
+  );
+  if (objectClaim !== undefined || aggregateClaim !== undefined) {
+    if (
+      objectClaim?.aggregateId !== plan.aggregateId ||
+      aggregateClaim?.objectId !== plan.object.id
+    ) {
+      throw auditObjectClaimConflict(plan);
+    }
+    return;
+  }
+  const mayClaimInitialObject =
+    (plan.action === "request-review" &&
+      plan.object.kind === "review" &&
+      plan.expectedAggregateVersion === 0) ||
+    ((plan.action === "approve" || plan.action === "reject") &&
+      plan.object.kind === "decision" &&
+      revision.version === 1);
+  if (!mayClaimInitialObject) throw auditObjectClaimConflict(plan);
+  insertMarketingAuditObjectClaim(database, selection, plan, createdAt);
+}
+
 function advanceMarketingAuditAggregate(
   database: NodeSqlite.DatabaseSync,
   selection: MarketingWorkspaceSelection,
@@ -1105,6 +1205,9 @@ function advanceMarketingAuditAggregate(
     if (
       plan.beforeState !== "draft" ||
       plan.afterState !== "in-review" ||
+      plan.action !== "request-review" ||
+      plan.object.kind !== "review" ||
+      revision.version !== 1 ||
       plan.previousTransition !== undefined ||
       plan.previousSubject !== undefined ||
       readMarketingAuditAggregateHead(database, plan.aggregateId) !== undefined
@@ -1145,6 +1248,7 @@ function advanceMarketingAuditAggregate(
         nowIso,
       );
     insertMarketingAuditSubjectClaim(database, selection, plan, nowIso);
+    assertOrCreateMarketingAuditObjectClaim(database, selection, plan, revision, nowIso);
     return;
   }
 
@@ -1168,6 +1272,8 @@ function advanceMarketingAuditAggregate(
   ) {
     throw auditAggregateConflict(plan);
   }
+
+  assertOrCreateMarketingAuditObjectClaim(database, selection, plan, revision, nowIso);
 
   const currentClaim = marketingAuditSubjectClaim(database, selection.workspaceId, currentSubject);
   if (currentClaim?.aggregateId !== plan.aggregateId) throw auditAggregateConflict(plan);
@@ -1543,7 +1649,11 @@ export function makeMarketingCanonicalStore<RequestAuthority>(
           const expectedVersion = yield* decodeInput("expected-version", () =>
             decodeExpectedVersion(rawInput.expectedVersion),
           );
-          const operation = operationFor(object, expectedVersion);
+          const auditWritePlan = marketingAuditCanonicalWritePlan(rawInput);
+          const operation =
+            auditWritePlan?.action === "resubmit" && isReservedMarketingAuditSchema(rawInput.schema)
+              ? "resubmit-review-revision"
+              : operationFor(object, expectedVersion);
           yield* authorize(requestAuthority, {
             operation,
             selection,
@@ -1553,7 +1663,6 @@ export function makeMarketingCanonicalStore<RequestAuthority>(
             canonicalKey,
           });
           const input = yield* decodeWrite(rawInput, kind);
-          const auditWritePlan = marketingAuditCanonicalWritePlan(rawInput);
           const projection = input.projection;
           if (projection !== undefined) {
             if (input.object.kind !== "saved-output") {

@@ -114,6 +114,7 @@ const allContentOperations: ReadonlySet<MarketingCanonicalContentOperation> = ne
   "save-artifact-revision",
   "create-review",
   "record-review-revision",
+  "resubmit-review-revision",
   "create-decision",
   "record-decision-revision",
   "create-next-action",
@@ -359,6 +360,10 @@ function makeStores(
 
 function restoreExactV4Schema(database: NodeSqlite.DatabaseSync): void {
   database.exec(`
+    DROP TRIGGER auldric_marketing_audit_object_claims_immutable_delete;
+    DROP TRIGGER auldric_marketing_audit_object_claims_immutable_update;
+    DROP TRIGGER auldric_marketing_audit_object_claims_validate_insert;
+    DROP TABLE auldric_marketing_audit_object_claims;
     DROP TRIGGER auldric_marketing_audit_subject_claims_immutable_delete;
     DROP TRIGGER auldric_marketing_audit_subject_claims_immutable_update;
     DROP TRIGGER auldric_marketing_audit_subject_claims_validate_insert;
@@ -1287,6 +1292,9 @@ describe("canonical Marketing organization store", () => {
       const auditClaims = v5
         .prepare("SELECT COUNT(*) AS count FROM auldric_marketing_audit_subject_claims")
         .get() as unknown as { readonly count: number };
+      const auditObjectClaims = v5
+        .prepare("SELECT COUNT(*) AS count FROM auldric_marketing_audit_object_claims")
+        .get() as unknown as { readonly count: number };
       v5.close();
       assert.deepEqual(after, before);
       assert.deepEqual(versions, [
@@ -1299,10 +1307,12 @@ describe("canonical Marketing organization store", () => {
       assert.equal(artifactReferences.count, 0);
       assert.deepEqual(auditTables, [
         { name: "auldric_marketing_audit_aggregate_heads" },
+        { name: "auldric_marketing_audit_object_claims" },
         { name: "auldric_marketing_audit_subject_claims" },
       ]);
       assert.equal(auditHeads.count, 0);
       assert.equal(auditClaims.count, 0);
+      assert.equal(auditObjectClaims.count, 0);
     }),
   );
 
@@ -1318,19 +1328,18 @@ describe("canonical Marketing organization store", () => {
       const partial = new NodeSqlite.DatabaseSync(databasePath);
       restoreExactV4Schema(partial);
       partial.exec(`
-        CREATE TABLE auldric_canonical_artifact_revision_references (
-          revision_id TEXT NOT NULL,
-          ordinal INTEGER NOT NULL,
-          target_object_id TEXT NOT NULL,
-          target_revision_id TEXT NOT NULL,
-          target_version INTEGER NOT NULL
+        CREATE TABLE auldric_marketing_audit_object_claims (
+          workspace_id TEXT NOT NULL,
+          object_kind TEXT NOT NULL,
+          object_id TEXT NOT NULL,
+          aggregate_id TEXT NOT NULL
         );
       `);
       const malformedSql = (
         partial
           .prepare(
             `SELECT sql FROM sqlite_master
-             WHERE name = 'auldric_canonical_artifact_revision_references'`,
+             WHERE name = 'auldric_marketing_audit_object_claims'`,
           )
           .get() as unknown as { readonly sql: string }
       ).sql;
@@ -1352,7 +1361,7 @@ describe("canonical Marketing organization store", () => {
         inspection
           .prepare(
             `SELECT sql FROM sqlite_master
-             WHERE name = 'auldric_canonical_artifact_revision_references'`,
+             WHERE name = 'auldric_marketing_audit_object_claims'`,
           )
           .get() as unknown as { readonly sql: string }
       ).sql;
@@ -1362,10 +1371,22 @@ describe("canonical Marketing organization store", () => {
            WHERE type = 'trigger' AND name LIKE 'auldric_canonical_artifact_references_%'`,
         )
         .get() as unknown as { readonly count: number };
+      const rolledBackTables = inspection
+        .prepare(
+          `SELECT name FROM sqlite_master
+           WHERE type = 'table' AND name IN (
+             'auldric_canonical_artifact_revision_references',
+             'auldric_marketing_audit_aggregate_heads',
+             'auldric_marketing_audit_subject_claims'
+           )
+           ORDER BY name`,
+        )
+        .all();
       inspection.close();
       assert.deepEqual(versions, [{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }]);
       assert.equal(retainedSql, malformedSql);
       assert.equal(v5Triggers.count, 0);
+      assert.deepEqual(rolledBackTables, []);
 
       const spoofedRoot = makeRoot();
       const spoofedAuthority = requestAuthority(80);
@@ -1378,12 +1399,11 @@ describe("canonical Marketing organization store", () => {
       const spoofed = new NodeSqlite.DatabaseSync(spoofedPath);
       restoreExactV4Schema(spoofed);
       spoofed.exec(`
-        CREATE TABLE auldric_canonical_artifact_revision_references (
-          revision_id TEXT NOT NULL,
-          ordinal INTEGER NOT NULL,
-          target_object_id TEXT NOT NULL,
-          target_revision_id TEXT NOT NULL,
-          target_version INTEGER NOT NULL
+        CREATE TABLE auldric_marketing_audit_object_claims (
+          workspace_id TEXT NOT NULL,
+          object_kind TEXT NOT NULL,
+          object_id TEXT NOT NULL,
+          aggregate_id TEXT NOT NULL
         );
         INSERT INTO auldric_organization_schema_migrations(version, applied_at)
         VALUES (5, 'spoofed-v5');
@@ -2384,6 +2404,10 @@ describe("canonical Marketing organization store", () => {
       const databasePath = organizationWorkspaceDatabasePath(root, owner.selection.organizationId);
       const database = new NodeSqlite.DatabaseSync(databasePath);
       database.exec(`
+        DROP TRIGGER auldric_marketing_audit_object_claims_immutable_delete;
+        DROP TRIGGER auldric_marketing_audit_object_claims_immutable_update;
+        DROP TRIGGER auldric_marketing_audit_object_claims_validate_insert;
+        DROP TABLE auldric_marketing_audit_object_claims;
         DROP TRIGGER auldric_marketing_audit_subject_claims_immutable_delete;
         DROP TRIGGER auldric_marketing_audit_subject_claims_immutable_update;
         DROP TRIGGER auldric_marketing_audit_subject_claims_validate_insert;

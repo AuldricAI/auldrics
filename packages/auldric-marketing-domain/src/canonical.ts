@@ -168,6 +168,7 @@ export const MarketingCanonicalContentOperation = Schema.Literals([
   "save-artifact-revision",
   "create-review",
   "record-review-revision",
+  "resubmit-review-revision",
   "create-decision",
   "record-decision-revision",
   "create-next-action",

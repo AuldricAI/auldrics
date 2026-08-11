@@ -951,6 +951,13 @@ const organizationSchemaV5Columns = {
     "created_at",
     "updated_at",
   ],
+  auldric_marketing_audit_object_claims: [
+    "workspace_id",
+    "object_kind",
+    "object_id",
+    "aggregate_id",
+    "created_at",
+  ],
   auldric_marketing_audit_subject_claims: [
     "workspace_id",
     "artifact_id",
@@ -985,6 +992,9 @@ const organizationSchemaV5Triggers = [
   "auldric_marketing_audit_aggregate_heads_validate_insert",
   "auldric_marketing_audit_aggregate_heads_validate_target_update",
   "auldric_marketing_audit_aggregate_heads_validate_update",
+  "auldric_marketing_audit_object_claims_immutable_delete",
+  "auldric_marketing_audit_object_claims_immutable_update",
+  "auldric_marketing_audit_object_claims_validate_insert",
   "auldric_marketing_audit_subject_claims_immutable_delete",
   "auldric_marketing_audit_subject_claims_immutable_update",
   "auldric_marketing_audit_subject_claims_validate_insert",
@@ -1549,6 +1559,16 @@ function createOrganizationSchemaV5Objects(database: NodeSqlite.DatabaseSync): v
     CREATE INDEX auldric_marketing_audit_subject_claims_aggregate
       ON auldric_marketing_audit_subject_claims(aggregate_id, artifact_revision_id);
 
+    CREATE TABLE auldric_marketing_audit_object_claims (
+      workspace_id TEXT NOT NULL,
+      object_kind TEXT NOT NULL CHECK (object_kind IN ('review', 'decision')),
+      object_id TEXT NOT NULL REFERENCES auldric_canonical_objects(object_id),
+      aggregate_id TEXT NOT NULL REFERENCES auldric_marketing_audit_aggregate_heads(aggregate_id),
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, object_kind, object_id),
+      UNIQUE (workspace_id, aggregate_id, object_kind)
+    );
+
     CREATE TRIGGER auldric_marketing_audit_aggregate_heads_validate_insert
     BEFORE INSERT ON auldric_marketing_audit_aggregate_heads
     WHEN NEW.aggregate_version <> 1
@@ -1636,6 +1656,14 @@ function createOrganizationSchemaV5Objects(database: NodeSqlite.DatabaseSync): v
           AND c.artifact_revision_id = NEW.current_artifact_revision_id
           AND c.artifact_version = NEW.current_artifact_version
       )
+      OR NOT EXISTS (
+        SELECT 1
+        FROM auldric_marketing_audit_object_claims AS c
+        WHERE c.aggregate_id = NEW.aggregate_id
+          AND c.workspace_id = NEW.workspace_id
+          AND c.object_kind = NEW.head_object_kind
+          AND c.object_id = NEW.head_object_id
+      )
     BEGIN
       SELECT RAISE(ABORT, 'invalid Marketing audit aggregate target');
     END;
@@ -1644,6 +1672,37 @@ function createOrganizationSchemaV5Objects(database: NodeSqlite.DatabaseSync): v
     BEFORE DELETE ON auldric_marketing_audit_aggregate_heads
     BEGIN
       SELECT RAISE(ABORT, 'Marketing audit aggregate heads cannot be deleted');
+    END;
+
+    CREATE TRIGGER auldric_marketing_audit_object_claims_validate_insert
+    BEFORE INSERT ON auldric_marketing_audit_object_claims
+    WHEN NOT EXISTS (
+      SELECT 1
+      FROM auldric_marketing_audit_aggregate_heads AS h
+      WHERE h.aggregate_id = NEW.aggregate_id
+        AND h.workspace_id = NEW.workspace_id
+    )
+      OR NOT EXISTS (
+        SELECT 1
+        FROM auldric_canonical_objects AS o
+        WHERE o.object_id = NEW.object_id
+          AND o.object_kind = NEW.object_kind
+          AND o.workspace_id = NEW.workspace_id
+      )
+    BEGIN
+      SELECT RAISE(ABORT, 'invalid Marketing audit object claim');
+    END;
+
+    CREATE TRIGGER auldric_marketing_audit_object_claims_immutable_update
+    BEFORE UPDATE ON auldric_marketing_audit_object_claims
+    BEGIN
+      SELECT RAISE(ABORT, 'Marketing audit object claims are immutable');
+    END;
+
+    CREATE TRIGGER auldric_marketing_audit_object_claims_immutable_delete
+    BEFORE DELETE ON auldric_marketing_audit_object_claims
+    BEGIN
+      SELECT RAISE(ABORT, 'Marketing audit object claims are immutable');
     END;
 
     CREATE TRIGGER auldric_marketing_audit_subject_claims_validate_insert

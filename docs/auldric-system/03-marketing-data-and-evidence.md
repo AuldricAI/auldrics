@@ -35,9 +35,10 @@ provider, prompt, transport, or client integration is claimed here.
   `legacy-unrecorded`; migration never invents a historical viewer or privileged role.
 - Organization schema v5 adds exact artifact-revision references for audit records plus a
   workspace-scoped, monotonic review/decision aggregate head and permanent artifact-revision
-  claims. Reference and claim targets require an exact artifact revision, reference rows are
-  immutable and sealed, and migration neither fabricates audit history nor rewrites historical
-  seal values.
+  claims. Immutable two-way object claims bind every aggregate to one review object and at most one
+  decision object, with no cross-aggregate reuse. Reference and subject-claim targets require an
+  exact artifact revision, reference and object-claim rows are immutable, references are sealed,
+  and migration neither fabricates audit history nor rewrites historical seal values.
 - A server-held recovery capability binds one exact workspace and actor. It can promote that active
   actor only when a migrated organization has zero active approvers. Ordinary principals cannot
   invoke recovery, and demoting or revoking the final active approver fails closed.

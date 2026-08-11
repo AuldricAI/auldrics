@@ -103,19 +103,21 @@ that set is bounded by the server's configured Auldric state roots. They are not
 factory has no scoped shutdown signal that could prove every older adapter and lease is gone.
 
 Schema v5 adds exact artifact-revision subjects for consequential audit records plus one monotonic,
-workspace-scoped aggregate head across review and decision objects. Permanent subject claims keep
-both the old and replacement revisions bound after resubmission. References and claims have exact
-composite revision checks and artifact-kind triggers; reference rows remain immutable sealed
-children. Migration does not fabricate audit heads, claims, or references and does not rewrite
-historical seals.
+workspace-scoped aggregate head across review and decision objects. Immutable two-way object
+claims bind each aggregate to exactly one review object and, once a decision begins, exactly one
+decision object; either object is prevented from belonging to another aggregate. Permanent subject claims keep both the old and
+replacement revisions bound after resubmission. References and claims have exact composite
+revision checks and kind triggers; reference rows remain immutable sealed children. Migration does
+not fabricate audit heads, claims, or references and does not rewrite historical seals.
 
 Issue #11's `makeMarketingAuditService` accepts only opaque request authority, workspace selection,
 canonical IDs and versions, exact artifact and prior-transition references, rationale, source
 lineage, and idempotency. Its state policy derives capacity and before/after state; callers cannot
 provide actor, role, timestamp, or approval attribution. Resubmission binds the exact prior change
-request and old/new artifact revisions. A module-private write capability reserves the audit schema
-keys, and the canonical transaction checks and advances the exact aggregate predecessor before it
-commits. The canonical write revalidates current membership and returns the immutable
+request and old/new artifact revisions while advancing the already-claimed review object. A
+module-private write capability reserves the audit schema keys, and the canonical transaction
+checks and advances the exact aggregate predecessor and object claims before it commits. The
+canonical write revalidates current membership and returns the immutable
 actor/role/time receipt from database read-back. Verified artifact authorship and generic decision
 provenance require an authority-bound exact canonical read; projections of caller-provided records
 are explicitly unverified displays.

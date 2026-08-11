@@ -43,9 +43,9 @@ machine-verifiable baseline.
   production request or prompt path imports it; production Marketing integration remains pending.
 - The issue #11 consequential-audit package boundary: exact artifact-revision subjects, immutable
   authorship/review/approval receipts, an exhaustive review and resubmission policy, one atomic
-  monotonic aggregate across review and decision objects, fail-closed role checks, safe historical
-  teammate display, and authority-bound read-back-derived actor/role/time. No production RPC,
-  workflow, or UI consumes it yet.
+  monotonic aggregate with permanent one-review/one-decision object claims, fail-closed role
+  checks, safe historical teammate display, and authority-bound read-back-derived actor/role/time.
+  No production RPC, workflow, or UI consumes it yet.
 - This reviewed Marketing-domain authority and requirements spine.
 
 ## Capability status

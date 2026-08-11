@@ -6,6 +6,7 @@ import type {
 import type { MarketingCanonicalRegistryWriteContext } from "./canonicalStore.ts";
 import type { MarketingAuditAggregateId } from "./identity.ts";
 import type {
+  MarketingAuditAction,
   MarketingArtifactRevisionSubject,
   MarketingAuditTransitionReference,
   MarketingReviewState,
@@ -16,6 +17,7 @@ export const MARKETING_APPROVAL_TRANSITION_SCHEMA_KEY = "audit/approval-transiti
 export const MARKETING_AUDIT_SCHEMA_VERSION = 1;
 
 export interface MarketingAuditCanonicalWritePlan {
+  readonly action: MarketingAuditAction;
   readonly aggregateId: MarketingAuditAggregateId;
   readonly expectedAggregateVersion: number;
   readonly beforeState: MarketingReviewState;

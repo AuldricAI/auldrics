@@ -69,6 +69,7 @@ const canonicalOperationCategory = {
   "save-artifact-revision": "save",
   "create-review": "save",
   "record-review-revision": "review",
+  "resubmit-review-revision": "save",
   "create-decision": "approve",
   "record-decision-revision": "approve",
   "create-next-action": "create",

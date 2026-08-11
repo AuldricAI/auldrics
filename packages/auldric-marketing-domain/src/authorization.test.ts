@@ -146,6 +146,7 @@ const canonicalOperations: ReadonlyArray<MarketingCanonicalContentOperation> = [
   "save-artifact-revision",
   "create-review",
   "record-review-revision",
+  "resubmit-review-revision",
   "create-decision",
   "record-decision-revision",
   "create-next-action",
@@ -196,7 +197,7 @@ describe("Marketing role authorization", () => {
       "reviewer",
       "approver",
     ];
-    assert.equal(canonicalOperations.length, 21);
+    assert.equal(canonicalOperations.length, 22);
     for (const role of roles) {
       for (const operation of canonicalOperations) {
         const category = marketingCanonicalOperationCategory(operation);

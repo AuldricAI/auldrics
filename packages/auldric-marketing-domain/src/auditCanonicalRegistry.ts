@@ -157,6 +157,7 @@ function exactTrustedPlan(
   return (
     plan.object.kind === context.object.kind &&
     plan.object.id === context.object.id &&
+    plan.action === payload.action &&
     plan.aggregateId === payload.aggregateId &&
     plan.expectedAggregateVersion + 1 === payload.aggregateVersion &&
     plan.beforeState === payload.beforeState &&

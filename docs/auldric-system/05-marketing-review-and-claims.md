@@ -20,17 +20,19 @@ The Marketing domain now defines one exhaustive review policy:
 - an author requests review from `draft` to `in-review`;
 - a reviewer requests changes or completes review from `in-review`;
 - an author resubmits an exact replacement artifact revision from `changes-requested` to
-  `in-review`, retaining the preceding change request and old subject;
+  `in-review` on the same review object, retaining the preceding change request and old subject;
 - an approver approves or rejects from `reviewed`, and may reopen an approved or rejected subject;
 - roles may hold multiple capacities; the policy does not invent separation-of-duties rules.
 
 Review and approval transitions target one exact immutable artifact revision. A subject-scoped
 aggregate serializes review and decision objects behind one exact predecessor and monotonic
-version. The aggregate head, permanent old/new subject claims, canonical revision, idempotency
+version. Immutable two-way claims bind exactly one review object and at most one decision object to
+that aggregate, while preventing either object from being claimed by another aggregate. The
+aggregate head, object and permanent old/new subject claims, canonical revision, idempotency
 receipt, and role receipt commit in one immediate transaction. Stale or concurrent forks therefore
-cannot approve by selecting a new decision ID. Audit schema keys are reserved by the canonical
-store and require a module-private service capability, so neither the exported registry handler nor
-a generic canonical write can mint a transition.
+cannot take another aggregate's review or select a new decision ID. Audit schema keys are reserved
+by the canonical store and require a module-private service capability, so neither the exported
+registry handler nor a generic canonical write can mint a transition.
 
 Transitions persist with exact prior-transition and source references, expected object versions,
 idempotency, normalized rationale, and schema v5 child seals. Actor, role-at-action, and time come
