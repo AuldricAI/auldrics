@@ -165,3 +165,28 @@ consequential review/audit composition and #19 must supply approved workflow def
 before that adapter can save the choice and activate a selected workflow. The pure kernel performs
 no I/O, persistence, provider/prompt/session/transport work, endpoint handling, UI work, 90-day
 planning, or Dev handoff.
+
+## Dormant workflow catalog core
+
+The issue #19 static core is available through the `workflow-catalog`, `workflow-artifact`, and
+`workflow-registry` subpaths. It re-authors the audited Marketing Strategy and GTM definitions as
+two versioned six-stage workflows, 12 parent artifacts, 71 required/optional child artifacts, and
+the seven registered artifact families. Every child binds one exact field contract, source floor,
+schema, renderer, parent, and order. Parent payloads must retain the complete required and optional
+membership; a missing required child can never report a complete rollup.
+
+Artifact revisions save the exact workflow/stage/artifact/schema/renderer/rule snapshot needed for
+historical projection. Payload validation rejects unknown fields, wrong field types, unqualified
+claims, phantom lineage, changed active snapshots, and inexact rollups. Registered view handlers
+project data into family-specific view models; they do not infer a renderer from a filename,
+workflow name, or arbitrary payload shape.
+
+This core is intentionally not activated or server-served yet. The registry extension requires
+injected source-coverage, review-signal, and child-rollup verifiers and provides no permissive
+defaults: issue #9 must prove source/evidence coverage, issue #11 must prove accepted review
+signals, and the #19 server composition must resolve every rollup target to the matching current
+child revision in the physical organization database. Issue #18 still owns the Marketing-only
+workflow kernel and Day 0 route activation. Until those prerequisites compose the handlers behind
+explicit Marketing selection, these definitions are a tested dormant domain catalog, not a
+shipped workflow claim or a reason to change T3 runtime, provider, session, transport, or Dev
+behavior.

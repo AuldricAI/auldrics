@@ -51,6 +51,18 @@
       "types": "./src/day0Errors.ts",
       "import": "./src/day0Errors.ts"
     },
+    "./workflow-artifact": {
+      "types": "./src/workflowArtifact.ts",
+      "import": "./src/workflowArtifact.ts"
+    },
+    "./workflow-catalog": {
+      "types": "./src/workflowCatalog.ts",
+      "import": "./src/workflowCatalog.ts"
+    },
+    "./workflow-registry": {
+      "types": "./src/workflowRegistry.ts",
+      "import": "./src/workflowRegistry.ts"
+    },
     "./workspace-store": {
       "types": "./src/workspaceStore.ts",
       "import": "./src/workspaceStore.ts"
