@@ -11,7 +11,6 @@ import * as TestClock from "effect/testing/TestClock";
 
 import {
   MARKETING_APPROVAL_TRANSITION_SCHEMA,
-  MARKETING_REVIEW_TRANSITION_SCHEMA,
   marketingAuditCanonicalSchemaHandler,
 } from "./auditCanonicalRegistry.ts";
 import { makeMarketingAuditService } from "./auditService.ts";
@@ -29,6 +28,10 @@ import {
 } from "./canonicalErrors.ts";
 import { makeMarketingCanonicalStore, type MarketingCanonicalRegistry } from "./canonicalStore.ts";
 import {
+  makeMarketingCanonicalRegistryWithSchemaHandlers,
+  marketingEvidenceCanonicalSchemaHandler,
+} from "./evidenceCanonicalRegistry.ts";
+import {
   MarketingArtifactId,
   MarketingDecisionId,
   MarketingIdempotencyKey,
@@ -41,7 +44,6 @@ import {
   T3ActorIssuer,
   T3ActorSubject,
 } from "./identity.ts";
-import { projectMarketingArtifactAuthorship } from "./provenance.ts";
 import {
   type MarketingAuthorizedActorIdentity,
   makeOrganizationWorkspaceStore,
@@ -93,22 +95,8 @@ function authority(seed: number, invitedRole: MarketingWorkspaceRole): TestAutho
 const ArtifactPayload = Schema.Struct({ title: Schema.String });
 const decodeArtifactPayload = Schema.decodeUnknownEffect(ArtifactPayload);
 
-function auditSchema(context: {
-  readonly schema: { readonly key: string; readonly version: number };
-}) {
-  return (
-    (context.schema.key === MARKETING_REVIEW_TRANSITION_SCHEMA.key &&
-      context.schema.version === MARKETING_REVIEW_TRANSITION_SCHEMA.version) ||
-    (context.schema.key === MARKETING_APPROVAL_TRANSITION_SCHEMA.key &&
-      context.schema.version === MARKETING_APPROVAL_TRANSITION_SCHEMA.version)
-  );
-}
-
-const registry: MarketingCanonicalRegistry = {
+const fallbackRegistry: MarketingCanonicalRegistry = {
   validatePayload: (context, payload) => {
-    if (auditSchema(context)) {
-      return marketingAuditCanonicalSchemaHandler.validatePayload(context, payload);
-    }
     if (
       !(
         (context.schema.key === "artifact/basic" && context.object.kind === "artifact") ||
@@ -129,13 +117,15 @@ const registry: MarketingCanonicalRegistry = {
       ),
     );
   },
-  projectFacts: (context, payload) =>
-    auditSchema(context)
-      ? marketingAuditCanonicalSchemaHandler.projectFacts(context, payload)
-      : Effect.succeed([]),
+  projectFacts: () => Effect.succeed([]),
   validateDefinition: () => Effect.void,
   validateRenderer: () => Effect.void,
 };
+
+const registry = makeMarketingCanonicalRegistryWithSchemaHandlers({
+  handlers: [marketingEvidenceCanonicalSchemaHandler, marketingAuditCanonicalSchemaHandler],
+  fallback: fallbackRegistry,
+});
 
 const allPermissions = new Set<MarketingWorkspacePermission>([
   "bootstrap-new-organization",
@@ -260,14 +250,18 @@ describe("Marketing consequential audit service", () => {
           },
           payload: { title: "Launch brief" },
         });
-        const authorship = projectMarketingArtifactAuthorship(artifact);
-        assert.equal(authorship.actorId, editorBinding.marketingActorId);
-        assert.equal(authorship.actorRole, "editor");
-
         const subject = {
           artifactId,
           revision: { revisionId: artifact.revisionId, version: artifact.version },
         };
+        const authorship = yield* environment.service.readArtifactAuthorship({
+          requestAuthority: editor,
+          selection: environment.selection,
+          subject,
+        });
+        assert.equal(authorship.actorId, editorBinding.marketingActorId);
+        assert.equal(authorship.actorRole, "editor");
+        assert.equal(authorship.verification, "canonical-read-back");
         const reviewId = MarketingReviewId.make(`mrev_${uuid(11)}`);
         const requested = yield* environment.service.recordReviewTransition({
           requestAuthority: editor,
@@ -676,5 +670,427 @@ describe("Marketing consequential audit service", () => {
           .pipe(Effect.flip);
         assert.equal(expiredMissing._tag, "MarketingCanonicalNotFoundError");
       }),
+  );
+
+  it.effect(
+    "resubmits the exact replacement revision and preserves one review-to-approval aggregate",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(now.epochMilliseconds);
+        const environment = makeEnvironment(100);
+        const owner = authority(100, "approver");
+        const editor = authority(101, "editor");
+        const reviewer = authority(102, "reviewer");
+        yield* environment.workspaceStore.bootstrap({
+          requestAuthority: owner,
+          selection: environment.selection,
+          idempotencyKey: MarketingIdempotencyKey.make("audit-resubmit-bootstrap"),
+        });
+        yield* environment.workspaceStore.join({
+          requestAuthority: editor,
+          selection: environment.selection,
+          role: "editor",
+        });
+        yield* environment.workspaceStore.join({
+          requestAuthority: reviewer,
+          selection: environment.selection,
+          role: "reviewer",
+        });
+        const artifactId = MarketingArtifactId.make(`mart_${uuid(110)}`);
+        const artifactV1 = yield* environment.canonicalStore.write({
+          requestAuthority: editor,
+          selection: environment.selection,
+          object: { kind: "artifact", id: artifactId },
+          canonicalKey: MarketingCanonicalKey.make("artifacts/resubmit-proof"),
+          expectedVersion: MarketingExpectedVersion.make(0),
+          idempotencyKey: MarketingIdempotencyKey.make("audit-resubmit-artifact-v1"),
+          schema: {
+            key: MarketingCanonicalRegistryKey.make("artifact/basic"),
+            version: MarketingCanonicalVersion.make(1),
+          },
+          payload: { title: "First draft" },
+        });
+        const subjectV1 = {
+          artifactId,
+          revision: { revisionId: artifactV1.revisionId, version: artifactV1.version },
+        };
+        const initialReviewId = MarketingReviewId.make(`mrev_${uuid(111)}`);
+        const requested = yield* environment.service.recordReviewTransition({
+          requestAuthority: editor,
+          selection: environment.selection,
+          reviewId: initialReviewId,
+          canonicalKey: MarketingCanonicalKey.make("audit/review/resubmit-initial"),
+          expectedVersion: MarketingExpectedVersion.make(0),
+          idempotencyKey: MarketingIdempotencyKey.make("audit-resubmit-request"),
+          subject: subjectV1,
+          action: "request-review",
+          rationale: "Ready for review",
+        });
+        const changesRequested = yield* environment.service.recordReviewTransition({
+          requestAuthority: reviewer,
+          selection: environment.selection,
+          reviewId: initialReviewId,
+          canonicalKey: MarketingCanonicalKey.make("audit/review/resubmit-initial"),
+          expectedVersion: MarketingExpectedVersion.make(1),
+          idempotencyKey: MarketingIdempotencyKey.make("audit-resubmit-changes"),
+          subject: subjectV1,
+          previousTransition: { kind: "review", reference: requested.review },
+          action: "request-changes",
+          rationale: "Clarify the launch claim",
+        });
+
+        const artifactV2 = yield* environment.canonicalStore.write({
+          requestAuthority: editor,
+          selection: environment.selection,
+          object: { kind: "artifact", id: artifactId },
+          canonicalKey: MarketingCanonicalKey.make("artifacts/resubmit-proof"),
+          expectedVersion: MarketingExpectedVersion.make(1),
+          idempotencyKey: MarketingIdempotencyKey.make("audit-resubmit-artifact-v2"),
+          schema: {
+            key: MarketingCanonicalRegistryKey.make("artifact/basic"),
+            version: MarketingCanonicalVersion.make(1),
+          },
+          payload: { title: "Clarified draft" },
+        });
+        const subjectV2 = {
+          artifactId,
+          revision: { revisionId: artifactV2.revisionId, version: artifactV2.version },
+        };
+        const resubmittedReviewId = MarketingReviewId.make(`mrev_${uuid(112)}`);
+        const resubmitted = yield* environment.service.recordReviewTransition({
+          requestAuthority: editor,
+          selection: environment.selection,
+          reviewId: resubmittedReviewId,
+          canonicalKey: MarketingCanonicalKey.make("audit/review/resubmit-replacement"),
+          expectedVersion: MarketingExpectedVersion.make(0),
+          idempotencyKey: MarketingIdempotencyKey.make("audit-resubmit-submit"),
+          previousSubject: subjectV1,
+          subject: subjectV2,
+          previousTransition: { kind: "review", reference: changesRequested.review },
+          action: "resubmit",
+          rationale: "The requested clarification is now in revision two",
+        });
+        assert.equal(resubmitted.beforeState, "changes-requested");
+        assert.equal(resubmitted.afterState, "in-review");
+        assert.deepEqual(resubmitted.previousSubject, subjectV1);
+        assert.deepEqual(resubmitted.subject, subjectV2);
+        assert.equal(resubmitted.aggregateId, requested.aggregateId);
+        assert.equal(resubmitted.aggregateVersion, 3);
+
+        const completed = yield* environment.service.recordReviewTransition({
+          requestAuthority: reviewer,
+          selection: environment.selection,
+          reviewId: resubmittedReviewId,
+          canonicalKey: MarketingCanonicalKey.make("audit/review/resubmit-replacement"),
+          expectedVersion: MarketingExpectedVersion.make(1),
+          idempotencyKey: MarketingIdempotencyKey.make("audit-resubmit-complete"),
+          subject: subjectV2,
+          previousTransition: { kind: "review", reference: resubmitted.review },
+          action: "complete-review",
+          rationale: "The changed revision resolves the request",
+        });
+        const approved = yield* environment.service.recordApprovalTransition({
+          requestAuthority: owner,
+          selection: environment.selection,
+          decisionId: MarketingDecisionId.make(`mdec_${uuid(113)}`),
+          canonicalKey: MarketingCanonicalKey.make("audit/approval/resubmit-proof"),
+          expectedVersion: MarketingExpectedVersion.make(0),
+          idempotencyKey: MarketingIdempotencyKey.make("audit-resubmit-approve"),
+          subject: subjectV2,
+          previousTransition: { kind: "review", reference: completed.review },
+          action: "approve",
+          rationale: "Revision two is approved",
+        });
+        assert.equal(approved.aggregateId, requested.aggregateId);
+        assert.equal(approved.aggregateVersion, 5);
+
+        const storedResubmission = yield* environment.canonicalStore.readRevision({
+          requestAuthority: owner,
+          selection: environment.selection,
+          object: { kind: "review", id: resubmittedReviewId },
+          revision: resubmitted.review.revision,
+        });
+        assert.deepEqual(storedResubmission.artifactReferences, [subjectV1, subjectV2]);
+        const decisionProvenance = yield* environment.service.readDecisionProvenance({
+          requestAuthority: owner,
+          selection: environment.selection,
+          decision: approved.decision,
+        });
+        assert.equal(decisionProvenance.verification, "canonical-read-back");
+        assert.equal(decisionProvenance.approvalProof, "verified");
+
+        const oldSubjectReclaim = yield* environment.service
+          .recordReviewTransition({
+            requestAuthority: editor,
+            selection: environment.selection,
+            reviewId: MarketingReviewId.make(`mrev_${uuid(114)}`),
+            canonicalKey: MarketingCanonicalKey.make("audit/review/reclaim-old-revision"),
+            expectedVersion: MarketingExpectedVersion.make(0),
+            idempotencyKey: MarketingIdempotencyKey.make("audit-resubmit-reclaim-old"),
+            subject: subjectV1,
+            action: "request-review",
+            rationale: "An old subject cannot fork a fresh audit history",
+          })
+          .pipe(Effect.flip);
+        assert.equal(oldSubjectReclaim._tag, "MarketingCanonicalConflictError");
+        if (oldSubjectReclaim._tag === "MarketingCanonicalConflictError") {
+          assert.equal(oldSubjectReclaim.reason, "audit_subject_already_claimed");
+        }
+      }),
+  );
+
+  it.effect("serializes cross-object approval forks and distinct initial review claims", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now.epochMilliseconds);
+      const environment = makeEnvironment(130);
+      const owner = authority(130, "approver");
+      const editor = authority(131, "editor");
+      const reviewer = authority(132, "reviewer");
+      yield* environment.workspaceStore.bootstrap({
+        requestAuthority: owner,
+        selection: environment.selection,
+        idempotencyKey: MarketingIdempotencyKey.make("audit-fork-bootstrap"),
+      });
+      yield* environment.workspaceStore.join({
+        requestAuthority: editor,
+        selection: environment.selection,
+        role: "editor",
+      });
+      yield* environment.workspaceStore.join({
+        requestAuthority: reviewer,
+        selection: environment.selection,
+        role: "reviewer",
+      });
+      const permissiveFallback: MarketingCanonicalRegistry = {
+        validatePayload: (_context, payload) => Effect.succeed(payload),
+        projectFacts: () => Effect.succeed([]),
+        validateDefinition: () => Effect.void,
+        validateRenderer: () => Effect.void,
+      };
+      const untrustedCanonicalStore = makeMarketingCanonicalStore({
+        workspaceStore: environment.workspaceStore,
+        registry: makeMarketingCanonicalRegistryWithSchemaHandlers({
+          handlers: [marketingAuditCanonicalSchemaHandler],
+          fallback: permissiveFallback,
+        }),
+        authorize: makeMarketingRoleAuthorization<TestAuthority>().authorizeCanonical,
+      });
+
+      const artifactId = MarketingArtifactId.make(`mart_${uuid(140)}`);
+      const artifact = yield* environment.canonicalStore.write({
+        requestAuthority: editor,
+        selection: environment.selection,
+        object: { kind: "artifact", id: artifactId },
+        canonicalKey: MarketingCanonicalKey.make("artifacts/cross-object-fork"),
+        expectedVersion: MarketingExpectedVersion.make(0),
+        idempotencyKey: MarketingIdempotencyKey.make("audit-fork-artifact"),
+        schema: {
+          key: MarketingCanonicalRegistryKey.make("artifact/basic"),
+          version: MarketingCanonicalVersion.make(1),
+        },
+        payload: { title: "Fork proof" },
+      });
+      const subject = {
+        artifactId,
+        revision: { revisionId: artifact.revisionId, version: artifact.version },
+      };
+      const reviewId = MarketingReviewId.make(`mrev_${uuid(141)}`);
+      const requested = yield* environment.service.recordReviewTransition({
+        requestAuthority: editor,
+        selection: environment.selection,
+        reviewId,
+        canonicalKey: MarketingCanonicalKey.make("audit/review/cross-object-fork"),
+        expectedVersion: MarketingExpectedVersion.make(0),
+        idempotencyKey: MarketingIdempotencyKey.make("audit-fork-request"),
+        subject,
+        action: "request-review",
+        rationale: "Review this artifact",
+      });
+      const rawApproveBeforeReviewedId = MarketingDecisionId.make(`mdec_${uuid(148)}`);
+      const rawApproveBeforeReviewed = yield* untrustedCanonicalStore
+        .write({
+          requestAuthority: owner,
+          selection: environment.selection,
+          object: { kind: "decision", id: rawApproveBeforeReviewedId },
+          canonicalKey: MarketingCanonicalKey.make("audit/approval/raw-before-reviewed"),
+          expectedVersion: MarketingExpectedVersion.make(0),
+          idempotencyKey: MarketingIdempotencyKey.make("audit-raw-before-reviewed"),
+          schema: MARKETING_APPROVAL_TRANSITION_SCHEMA,
+          payload: {
+            format: "auldric-marketing-audit-v1",
+            aggregateId: requested.aggregateId,
+            aggregateVersion: requested.aggregateVersion + 1,
+            kind: "approval-transition",
+            action: "approve",
+            capacity: "approver",
+            beforeState: "reviewed",
+            afterState: "approved",
+            subject,
+            previousTransition: { kind: "review", reference: requested.review },
+            rationale: "A raw write must not skip review",
+          },
+          artifactReferences: [subject],
+          reviewReferences: [requested.review],
+        })
+        .pipe(Effect.flip);
+      assert.equal(rawApproveBeforeReviewed._tag, "MarketingCanonicalValidationError");
+      if (rawApproveBeforeReviewed._tag === "MarketingCanonicalValidationError") {
+        assert.equal(rawApproveBeforeReviewed.reason, "schema_reference_incompatible");
+      }
+      const completed = yield* environment.service.recordReviewTransition({
+        requestAuthority: reviewer,
+        selection: environment.selection,
+        reviewId,
+        canonicalKey: MarketingCanonicalKey.make("audit/review/cross-object-fork"),
+        expectedVersion: MarketingExpectedVersion.make(1),
+        idempotencyKey: MarketingIdempotencyKey.make("audit-fork-complete"),
+        subject,
+        previousTransition: { kind: "review", reference: requested.review },
+        action: "complete-review",
+        rationale: "Review complete",
+      });
+      const approvalBase = {
+        requestAuthority: owner,
+        selection: environment.selection,
+        expectedVersion: MarketingExpectedVersion.make(0),
+        subject,
+        previousTransition: { kind: "review", reference: completed.review } as const,
+        action: "approve" as const,
+        rationale: "Approve the reviewed state",
+      };
+      const forkedApprovals = yield* Effect.all(
+        [
+          Effect.result(
+            environment.service.recordApprovalTransition({
+              ...approvalBase,
+              decisionId: MarketingDecisionId.make(`mdec_${uuid(142)}`),
+              canonicalKey: MarketingCanonicalKey.make("audit/approval/fork-a"),
+              idempotencyKey: MarketingIdempotencyKey.make("audit-fork-approve-a"),
+            }),
+          ),
+          Effect.result(
+            environment.service.recordApprovalTransition({
+              ...approvalBase,
+              decisionId: MarketingDecisionId.make(`mdec_${uuid(143)}`),
+              canonicalKey: MarketingCanonicalKey.make("audit/approval/fork-b"),
+              idempotencyKey: MarketingIdempotencyKey.make("audit-fork-approve-b"),
+            }),
+          ),
+        ],
+        { concurrency: "unbounded" },
+      );
+      assert.equal(forkedApprovals.filter((outcome) => outcome._tag === "Success").length, 1);
+      const forkFailure = forkedApprovals.find((outcome) => outcome._tag === "Failure");
+      assert.isDefined(forkFailure);
+      if (forkFailure?._tag === "Failure") {
+        assert.equal(forkFailure.failure._tag, "MarketingCanonicalConflictError");
+        if (forkFailure.failure._tag === "MarketingCanonicalConflictError") {
+          assert.equal(forkFailure.failure.reason, "audit_aggregate_stale");
+        }
+      }
+
+      const staleFreshDecision = yield* environment.service
+        .recordApprovalTransition({
+          ...approvalBase,
+          decisionId: MarketingDecisionId.make(`mdec_${uuid(144)}`),
+          canonicalKey: MarketingCanonicalKey.make("audit/approval/stale-fresh-id"),
+          idempotencyKey: MarketingIdempotencyKey.make("audit-fork-stale-fresh-id"),
+        })
+        .pipe(Effect.flip);
+      assert.equal(staleFreshDecision._tag, "MarketingCanonicalConflictError");
+      if (staleFreshDecision._tag === "MarketingCanonicalConflictError") {
+        assert.equal(staleFreshDecision.reason, "audit_aggregate_stale");
+      }
+
+      const rawStale = yield* untrustedCanonicalStore
+        .write({
+          requestAuthority: owner,
+          selection: environment.selection,
+          object: { kind: "decision", id: MarketingDecisionId.make(`mdec_${uuid(149)}`) },
+          canonicalKey: MarketingCanonicalKey.make("audit/approval/raw-stale-head"),
+          expectedVersion: MarketingExpectedVersion.make(0),
+          idempotencyKey: MarketingIdempotencyKey.make("audit-raw-stale-head"),
+          schema: MARKETING_APPROVAL_TRANSITION_SCHEMA,
+          payload: {
+            format: "auldric-marketing-audit-v1",
+            aggregateId: completed.aggregateId,
+            aggregateVersion: completed.aggregateVersion + 1,
+            kind: "approval-transition",
+            action: "approve",
+            capacity: "approver",
+            beforeState: "reviewed",
+            afterState: "approved",
+            subject,
+            previousTransition: { kind: "review", reference: completed.review },
+            rationale: "A raw stale head cannot fork the aggregate",
+          },
+          artifactReferences: [subject],
+          reviewReferences: [completed.review],
+        })
+        .pipe(Effect.flip);
+      assert.equal(rawStale._tag, "MarketingCanonicalValidationError");
+      if (rawStale._tag === "MarketingCanonicalValidationError") {
+        assert.equal(rawStale.reason, "schema_reference_incompatible");
+      }
+
+      const claimArtifactId = MarketingArtifactId.make(`mart_${uuid(145)}`);
+      const claimArtifact = yield* environment.canonicalStore.write({
+        requestAuthority: editor,
+        selection: environment.selection,
+        object: { kind: "artifact", id: claimArtifactId },
+        canonicalKey: MarketingCanonicalKey.make("artifacts/distinct-claim-race"),
+        expectedVersion: MarketingExpectedVersion.make(0),
+        idempotencyKey: MarketingIdempotencyKey.make("audit-claim-artifact"),
+        schema: {
+          key: MarketingCanonicalRegistryKey.make("artifact/basic"),
+          version: MarketingCanonicalVersion.make(1),
+        },
+        payload: { title: "Claim race" },
+      });
+      const claimSubject = {
+        artifactId: claimArtifactId,
+        revision: { revisionId: claimArtifact.revisionId, version: claimArtifact.version },
+      };
+      const claimOutcomes = yield* Effect.all(
+        [
+          Effect.result(
+            environment.service.recordReviewTransition({
+              requestAuthority: editor,
+              selection: environment.selection,
+              reviewId: MarketingReviewId.make(`mrev_${uuid(146)}`),
+              canonicalKey: MarketingCanonicalKey.make("audit/review/claim-race-a"),
+              expectedVersion: MarketingExpectedVersion.make(0),
+              idempotencyKey: MarketingIdempotencyKey.make("audit-claim-race-a"),
+              subject: claimSubject,
+              action: "request-review",
+              rationale: "Claim once",
+            }),
+          ),
+          Effect.result(
+            environment.service.recordReviewTransition({
+              requestAuthority: editor,
+              selection: environment.selection,
+              reviewId: MarketingReviewId.make(`mrev_${uuid(147)}`),
+              canonicalKey: MarketingCanonicalKey.make("audit/review/claim-race-b"),
+              expectedVersion: MarketingExpectedVersion.make(0),
+              idempotencyKey: MarketingIdempotencyKey.make("audit-claim-race-b"),
+              subject: claimSubject,
+              action: "request-review",
+              rationale: "Claim once",
+            }),
+          ),
+        ],
+        { concurrency: "unbounded" },
+      );
+      assert.equal(claimOutcomes.filter((outcome) => outcome._tag === "Success").length, 1);
+      const claimFailure = claimOutcomes.find((outcome) => outcome._tag === "Failure");
+      assert.isDefined(claimFailure);
+      if (claimFailure?._tag === "Failure") {
+        assert.equal(claimFailure.failure._tag, "MarketingCanonicalConflictError");
+        if (claimFailure.failure._tag === "MarketingCanonicalConflictError") {
+          assert.equal(claimFailure.failure.reason, "audit_subject_already_claimed");
+        }
+      }
+    }),
   );
 });

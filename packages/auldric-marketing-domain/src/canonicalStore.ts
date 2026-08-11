@@ -7,6 +7,13 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import {
+  bindMarketingAuditCanonicalContext,
+  exactAuditHeadReference,
+  isReservedMarketingAuditSchema,
+  type MarketingAuditCanonicalWritePlan,
+  marketingAuditCanonicalWritePlan,
+} from "./auditCanonicalAccess.ts";
+import {
   type MarketingArtifactRevisionReference,
   MarketingArtifactRevisionReference as MarketingArtifactRevisionReferenceSchema,
   MarketingCanonicalContentOperation,
@@ -317,6 +324,21 @@ interface CanonicalIdempotencyRow {
   readonly objectId: string;
   readonly revisionId: string;
   readonly resultVersion: number;
+}
+
+interface MarketingAuditAggregateHeadRow {
+  readonly organizationId: string;
+  readonly projectId: string;
+  readonly workspaceId: string;
+  readonly currentState: string;
+  readonly aggregateVersion: number;
+  readonly headObjectId: string;
+  readonly headObjectKind: "review" | "decision";
+  readonly headRevisionId: string;
+  readonly headRevisionVersion: number;
+  readonly currentArtifactId: string;
+  readonly currentArtifactRevisionId: string;
+  readonly currentArtifactVersion: number;
 }
 
 const decodeCanonicalObjectIdentity = Schema.decodeUnknownSync(
@@ -990,6 +1012,226 @@ function insertArtifactReference(
     );
 }
 
+function readMarketingAuditAggregateHead(
+  database: NodeSqlite.DatabaseSync,
+  aggregateId: string,
+): MarketingAuditAggregateHeadRow | undefined {
+  return database
+    .prepare(
+      `SELECT organization_id AS organizationId,
+              project_id AS projectId,
+              workspace_id AS workspaceId,
+              current_state AS currentState,
+              aggregate_version AS aggregateVersion,
+              head_object_id AS headObjectId,
+              head_object_kind AS headObjectKind,
+              head_revision_id AS headRevisionId,
+              head_revision_version AS headRevisionVersion,
+              current_artifact_id AS currentArtifactId,
+              current_artifact_revision_id AS currentArtifactRevisionId,
+              current_artifact_version AS currentArtifactVersion
+       FROM auldric_marketing_audit_aggregate_heads
+       WHERE aggregate_id = ?`,
+    )
+    .get(aggregateId) as unknown as MarketingAuditAggregateHeadRow | undefined;
+}
+
+function marketingAuditSubjectClaim(
+  database: NodeSqlite.DatabaseSync,
+  workspaceId: string,
+  subject: MarketingArtifactRevisionReference,
+): { readonly aggregateId: string } | undefined {
+  return database
+    .prepare(
+      `SELECT aggregate_id AS aggregateId
+       FROM auldric_marketing_audit_subject_claims
+       WHERE workspace_id = ?
+         AND artifact_id = ?
+         AND artifact_revision_id = ?
+         AND artifact_version = ?`,
+    )
+    .get(
+      workspaceId,
+      subject.artifactId,
+      subject.revision.revisionId,
+      subject.revision.version,
+    ) as unknown as { readonly aggregateId: string } | undefined;
+}
+
+function insertMarketingAuditSubjectClaim(
+  database: NodeSqlite.DatabaseSync,
+  selection: MarketingWorkspaceSelection,
+  plan: MarketingAuditCanonicalWritePlan,
+  createdAt: string,
+): void {
+  database
+    .prepare(
+      `INSERT INTO auldric_marketing_audit_subject_claims(
+         workspace_id, artifact_id, artifact_revision_id,
+         artifact_version, aggregate_id, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      selection.workspaceId,
+      plan.subject.artifactId,
+      plan.subject.revision.revisionId,
+      plan.subject.revision.version,
+      plan.aggregateId,
+      createdAt,
+    );
+}
+
+function auditAggregateConflict(
+  plan: MarketingAuditCanonicalWritePlan,
+): MarketingCanonicalConflictError {
+  return new MarketingCanonicalConflictError({
+    reason: "audit_aggregate_stale",
+    object: plan.object,
+  });
+}
+
+function advanceMarketingAuditAggregate(
+  database: NodeSqlite.DatabaseSync,
+  selection: MarketingWorkspaceSelection,
+  plan: MarketingAuditCanonicalWritePlan,
+  revision: MarketingCanonicalRevisionReference,
+  nowIso: string,
+): void {
+  if (!Number.isInteger(plan.expectedAggregateVersion) || plan.expectedAggregateVersion < 0) {
+    throw auditAggregateConflict(plan);
+  }
+  const currentSubject = plan.previousSubject ?? plan.subject;
+  if (plan.expectedAggregateVersion === 0) {
+    if (
+      plan.beforeState !== "draft" ||
+      plan.afterState !== "in-review" ||
+      plan.previousTransition !== undefined ||
+      plan.previousSubject !== undefined ||
+      readMarketingAuditAggregateHead(database, plan.aggregateId) !== undefined
+    ) {
+      throw auditAggregateConflict(plan);
+    }
+    if (marketingAuditSubjectClaim(database, selection.workspaceId, plan.subject) !== undefined) {
+      throw new MarketingCanonicalConflictError({
+        reason: "audit_subject_already_claimed",
+        object: plan.object,
+      });
+    }
+    database
+      .prepare(
+        `INSERT INTO auldric_marketing_audit_aggregate_heads(
+           aggregate_id, organization_id, project_id, workspace_id,
+           current_state, aggregate_version,
+           head_object_id, head_object_kind, head_revision_id, head_revision_version,
+           current_artifact_id, current_artifact_revision_id, current_artifact_version,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        plan.aggregateId,
+        selection.organizationId,
+        selection.projectId,
+        selection.workspaceId,
+        plan.afterState,
+        1,
+        plan.object.id,
+        plan.object.kind,
+        revision.revisionId,
+        revision.version,
+        plan.subject.artifactId,
+        plan.subject.revision.revisionId,
+        plan.subject.revision.version,
+        nowIso,
+        nowIso,
+      );
+    insertMarketingAuditSubjectClaim(database, selection, plan, nowIso);
+    return;
+  }
+
+  const previous = plan.previousTransition;
+  const head = readMarketingAuditAggregateHead(database, plan.aggregateId);
+  if (previous === undefined || head === undefined) throw auditAggregateConflict(plan);
+  const expectedHead = exactAuditHeadReference(previous);
+  if (
+    head.organizationId !== selection.organizationId ||
+    head.projectId !== selection.projectId ||
+    head.workspaceId !== selection.workspaceId ||
+    head.currentState !== plan.beforeState ||
+    head.aggregateVersion !== plan.expectedAggregateVersion ||
+    head.headObjectId !== expectedHead.objectId ||
+    head.headObjectKind !== expectedHead.objectKind ||
+    head.headRevisionId !== expectedHead.revision.revisionId ||
+    head.headRevisionVersion !== expectedHead.revision.version ||
+    head.currentArtifactId !== currentSubject.artifactId ||
+    head.currentArtifactRevisionId !== currentSubject.revision.revisionId ||
+    head.currentArtifactVersion !== currentSubject.revision.version
+  ) {
+    throw auditAggregateConflict(plan);
+  }
+
+  const currentClaim = marketingAuditSubjectClaim(database, selection.workspaceId, currentSubject);
+  if (currentClaim?.aggregateId !== plan.aggregateId) throw auditAggregateConflict(plan);
+  if (plan.previousSubject !== undefined) {
+    if (
+      plan.previousSubject.artifactId === plan.subject.artifactId &&
+      plan.previousSubject.revision.revisionId === plan.subject.revision.revisionId &&
+      plan.previousSubject.revision.version === plan.subject.revision.version
+    ) {
+      throw auditAggregateConflict(plan);
+    }
+    if (marketingAuditSubjectClaim(database, selection.workspaceId, plan.subject) !== undefined) {
+      throw new MarketingCanonicalConflictError({
+        reason: "audit_subject_already_claimed",
+        object: plan.object,
+      });
+    }
+    insertMarketingAuditSubjectClaim(database, selection, plan, nowIso);
+  }
+
+  const updated = database
+    .prepare(
+      `UPDATE auldric_marketing_audit_aggregate_heads
+       SET current_state = ?, aggregate_version = ?,
+           head_object_id = ?, head_object_kind = ?,
+           head_revision_id = ?, head_revision_version = ?,
+           current_artifact_id = ?, current_artifact_revision_id = ?,
+           current_artifact_version = ?, updated_at = ?
+       WHERE aggregate_id = ?
+         AND aggregate_version = ?
+         AND current_state = ?
+         AND head_object_id = ?
+         AND head_object_kind = ?
+         AND head_revision_id = ?
+         AND head_revision_version = ?
+         AND current_artifact_id = ?
+         AND current_artifact_revision_id = ?
+         AND current_artifact_version = ?`,
+    )
+    .run(
+      plan.afterState,
+      plan.expectedAggregateVersion + 1,
+      plan.object.id,
+      plan.object.kind,
+      revision.revisionId,
+      revision.version,
+      plan.subject.artifactId,
+      plan.subject.revision.revisionId,
+      plan.subject.revision.version,
+      nowIso,
+      plan.aggregateId,
+      plan.expectedAggregateVersion,
+      plan.beforeState,
+      expectedHead.objectId,
+      expectedHead.objectKind,
+      expectedHead.revision.revisionId,
+      expectedHead.revision.version,
+      currentSubject.artifactId,
+      currentSubject.revision.revisionId,
+      currentSubject.revision.version,
+    );
+  if (updated.changes !== 1) throw auditAggregateConflict(plan);
+}
+
 function assertRevisionTarget(
   database: NodeSqlite.DatabaseSync,
   selection: MarketingWorkspaceSelection,
@@ -1220,6 +1462,15 @@ export function makeMarketingCanonicalStore<RequestAuthority>(
       decisionReferences,
       ...(projection === undefined ? {} : { projection }),
     };
+    const auditWritePlan = marketingAuditCanonicalWritePlan(input);
+    if (isReservedMarketingAuditSchema(schema)) {
+      if (kind !== "canonical" || auditWritePlan === undefined) {
+        return yield* validationFailure("schema_reference_incompatible", referenceText(schema));
+      }
+      bindMarketingAuditCanonicalContext(registryContext, auditWritePlan);
+    } else if (auditWritePlan !== undefined) {
+      return yield* validationFailure("schema_reference_incompatible", referenceText(schema));
+    }
     const jsonPayload = yield* Effect.try({
       try: () => decodeJson(input.payload),
       catch: () => validationFailure("payload_not_json", referenceText(schema)),
@@ -1302,6 +1553,7 @@ export function makeMarketingCanonicalStore<RequestAuthority>(
             canonicalKey,
           });
           const input = yield* decodeWrite(rawInput, kind);
+          const auditWritePlan = marketingAuditCanonicalWritePlan(rawInput);
           const projection = input.projection;
           if (projection !== undefined) {
             if (input.object.kind !== "saved-output") {
@@ -1558,6 +1810,15 @@ export function makeMarketingCanonicalStore<RequestAuthority>(
                        ) VALUES (?, ?, ?, ?)`,
                     )
                     .run(revisionId, fact.key, valueJson, sha256(valueJson));
+                }
+                if (auditWritePlan !== undefined) {
+                  advanceMarketingAuditAggregate(
+                    database,
+                    selection,
+                    auditWritePlan,
+                    { revisionId, version },
+                    nowIso,
+                  );
                 }
                 insertRevisionSeal(database, revisionId, nowIso);
 

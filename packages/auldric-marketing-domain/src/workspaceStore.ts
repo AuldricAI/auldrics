@@ -934,6 +934,31 @@ const organizationSchemaV5Columns = {
     "target_revision_id",
     "target_version",
   ],
+  auldric_marketing_audit_aggregate_heads: [
+    "aggregate_id",
+    "organization_id",
+    "project_id",
+    "workspace_id",
+    "current_state",
+    "aggregate_version",
+    "head_object_id",
+    "head_object_kind",
+    "head_revision_id",
+    "head_revision_version",
+    "current_artifact_id",
+    "current_artifact_revision_id",
+    "current_artifact_version",
+    "created_at",
+    "updated_at",
+  ],
+  auldric_marketing_audit_subject_claims: [
+    "workspace_id",
+    "artifact_id",
+    "artifact_revision_id",
+    "artifact_version",
+    "aggregate_id",
+    "created_at",
+  ],
 } as const;
 
 const organizationSchemaV3Triggers = [
@@ -956,6 +981,13 @@ const organizationSchemaV5Triggers = [
   "auldric_canonical_artifact_references_immutable_update",
   "auldric_canonical_artifact_references_reject_non_artifact",
   "auldric_canonical_artifact_references_reject_sealed_insert",
+  "auldric_marketing_audit_aggregate_heads_immutable_delete",
+  "auldric_marketing_audit_aggregate_heads_validate_insert",
+  "auldric_marketing_audit_aggregate_heads_validate_target_update",
+  "auldric_marketing_audit_aggregate_heads_validate_update",
+  "auldric_marketing_audit_subject_claims_immutable_delete",
+  "auldric_marketing_audit_subject_claims_immutable_update",
+  "auldric_marketing_audit_subject_claims_validate_insert",
 ] as const;
 
 interface SqliteSchemaDefinitionRow {
@@ -1474,6 +1506,179 @@ function createOrganizationSchemaV5Objects(database: NodeSqlite.DatabaseSync): v
     BEGIN
       SELECT RAISE(ABORT, 'canonical artifact revision references are immutable');
     END;
+
+    CREATE TABLE auldric_marketing_audit_aggregate_heads (
+      aggregate_id TEXT PRIMARY KEY,
+      organization_id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      workspace_id TEXT NOT NULL,
+      current_state TEXT NOT NULL CHECK (
+        current_state IN (
+          'in-review', 'changes-requested', 'reviewed', 'approved', 'rejected'
+        )
+      ),
+      aggregate_version INTEGER NOT NULL CHECK (aggregate_version > 0),
+      head_object_id TEXT NOT NULL,
+      head_object_kind TEXT NOT NULL CHECK (head_object_kind IN ('review', 'decision')),
+      head_revision_id TEXT NOT NULL,
+      head_revision_version INTEGER NOT NULL CHECK (head_revision_version > 0),
+      current_artifact_id TEXT NOT NULL,
+      current_artifact_revision_id TEXT NOT NULL,
+      current_artifact_version INTEGER NOT NULL CHECK (current_artifact_version > 0),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (head_object_id, head_revision_id, head_revision_version)
+        REFERENCES auldric_canonical_revisions(object_id, revision_id, version),
+      FOREIGN KEY (
+        current_artifact_id, current_artifact_revision_id, current_artifact_version
+      ) REFERENCES auldric_canonical_revisions(object_id, revision_id, version)
+    );
+
+    CREATE TABLE auldric_marketing_audit_subject_claims (
+      workspace_id TEXT NOT NULL,
+      artifact_id TEXT NOT NULL,
+      artifact_revision_id TEXT NOT NULL,
+      artifact_version INTEGER NOT NULL CHECK (artifact_version > 0),
+      aggregate_id TEXT NOT NULL REFERENCES auldric_marketing_audit_aggregate_heads(aggregate_id),
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_id, artifact_id, artifact_revision_id, artifact_version),
+      FOREIGN KEY (artifact_id, artifact_revision_id, artifact_version)
+        REFERENCES auldric_canonical_revisions(object_id, revision_id, version)
+    );
+
+    CREATE INDEX auldric_marketing_audit_subject_claims_aggregate
+      ON auldric_marketing_audit_subject_claims(aggregate_id, artifact_revision_id);
+
+    CREATE TRIGGER auldric_marketing_audit_aggregate_heads_validate_insert
+    BEFORE INSERT ON auldric_marketing_audit_aggregate_heads
+    WHEN NEW.aggregate_version <> 1
+      OR NEW.current_state <> 'in-review'
+      OR NEW.head_object_kind <> 'review'
+      OR NOT EXISTS (
+        SELECT 1
+        FROM auldric_canonical_revisions AS r
+        INNER JOIN auldric_canonical_objects AS o ON o.object_id = r.object_id
+        WHERE r.object_id = NEW.head_object_id
+          AND r.revision_id = NEW.head_revision_id
+          AND r.version = NEW.head_revision_version
+          AND r.object_kind = NEW.head_object_kind
+          AND o.organization_id = NEW.organization_id
+          AND o.project_id = NEW.project_id
+          AND o.workspace_id = NEW.workspace_id
+      )
+      OR NOT EXISTS (
+        SELECT 1
+        FROM auldric_canonical_revisions AS r
+        INNER JOIN auldric_canonical_objects AS o ON o.object_id = r.object_id
+        WHERE r.object_id = NEW.current_artifact_id
+          AND r.revision_id = NEW.current_artifact_revision_id
+          AND r.version = NEW.current_artifact_version
+          AND r.object_kind = 'artifact'
+          AND o.organization_id = NEW.organization_id
+          AND o.project_id = NEW.project_id
+          AND o.workspace_id = NEW.workspace_id
+      )
+    BEGIN
+      SELECT RAISE(ABORT, 'invalid initial Marketing audit aggregate head');
+    END;
+
+    CREATE TRIGGER auldric_marketing_audit_aggregate_heads_validate_update
+    BEFORE UPDATE ON auldric_marketing_audit_aggregate_heads
+    WHEN NEW.aggregate_id <> OLD.aggregate_id
+      OR NEW.organization_id <> OLD.organization_id
+      OR NEW.project_id <> OLD.project_id
+      OR NEW.workspace_id <> OLD.workspace_id
+      OR NEW.created_at <> OLD.created_at
+      OR NEW.aggregate_version <> OLD.aggregate_version + 1
+      OR NOT (
+        (OLD.current_state = 'in-review'
+          AND NEW.current_state IN ('changes-requested', 'reviewed'))
+        OR (OLD.current_state = 'changes-requested' AND NEW.current_state = 'in-review')
+        OR (OLD.current_state = 'reviewed' AND NEW.current_state IN ('approved', 'rejected'))
+        OR (OLD.current_state IN ('approved', 'rejected') AND NEW.current_state = 'in-review')
+      )
+    BEGIN
+      SELECT RAISE(ABORT, 'invalid Marketing audit aggregate transition');
+    END;
+
+    CREATE TRIGGER auldric_marketing_audit_aggregate_heads_validate_target_update
+    BEFORE UPDATE ON auldric_marketing_audit_aggregate_heads
+    WHEN NOT EXISTS (
+      SELECT 1
+      FROM auldric_canonical_revisions AS r
+      INNER JOIN auldric_canonical_objects AS o ON o.object_id = r.object_id
+      WHERE r.object_id = NEW.head_object_id
+        AND r.revision_id = NEW.head_revision_id
+        AND r.version = NEW.head_revision_version
+        AND r.object_kind = NEW.head_object_kind
+        AND o.organization_id = NEW.organization_id
+        AND o.project_id = NEW.project_id
+        AND o.workspace_id = NEW.workspace_id
+    )
+      OR NOT EXISTS (
+        SELECT 1
+        FROM auldric_canonical_revisions AS r
+        INNER JOIN auldric_canonical_objects AS o ON o.object_id = r.object_id
+        WHERE r.object_id = NEW.current_artifact_id
+          AND r.revision_id = NEW.current_artifact_revision_id
+          AND r.version = NEW.current_artifact_version
+          AND r.object_kind = 'artifact'
+          AND o.organization_id = NEW.organization_id
+          AND o.project_id = NEW.project_id
+          AND o.workspace_id = NEW.workspace_id
+      )
+      OR NOT EXISTS (
+        SELECT 1
+        FROM auldric_marketing_audit_subject_claims AS c
+        WHERE c.aggregate_id = NEW.aggregate_id
+          AND c.workspace_id = NEW.workspace_id
+          AND c.artifact_id = NEW.current_artifact_id
+          AND c.artifact_revision_id = NEW.current_artifact_revision_id
+          AND c.artifact_version = NEW.current_artifact_version
+      )
+    BEGIN
+      SELECT RAISE(ABORT, 'invalid Marketing audit aggregate target');
+    END;
+
+    CREATE TRIGGER auldric_marketing_audit_aggregate_heads_immutable_delete
+    BEFORE DELETE ON auldric_marketing_audit_aggregate_heads
+    BEGIN
+      SELECT RAISE(ABORT, 'Marketing audit aggregate heads cannot be deleted');
+    END;
+
+    CREATE TRIGGER auldric_marketing_audit_subject_claims_validate_insert
+    BEFORE INSERT ON auldric_marketing_audit_subject_claims
+    WHEN NOT EXISTS (
+      SELECT 1
+      FROM auldric_marketing_audit_aggregate_heads AS h
+      WHERE h.aggregate_id = NEW.aggregate_id
+        AND h.workspace_id = NEW.workspace_id
+    )
+      OR NOT EXISTS (
+        SELECT 1
+        FROM auldric_canonical_revisions AS r
+        INNER JOIN auldric_canonical_objects AS o ON o.object_id = r.object_id
+        WHERE r.object_id = NEW.artifact_id
+          AND r.revision_id = NEW.artifact_revision_id
+          AND r.version = NEW.artifact_version
+          AND r.object_kind = 'artifact'
+          AND o.workspace_id = NEW.workspace_id
+      )
+    BEGIN
+      SELECT RAISE(ABORT, 'invalid Marketing audit artifact subject claim');
+    END;
+
+    CREATE TRIGGER auldric_marketing_audit_subject_claims_immutable_update
+    BEFORE UPDATE ON auldric_marketing_audit_subject_claims
+    BEGIN
+      SELECT RAISE(ABORT, 'Marketing audit artifact subject claims are immutable');
+    END;
+
+    CREATE TRIGGER auldric_marketing_audit_subject_claims_immutable_delete
+    BEFORE DELETE ON auldric_marketing_audit_subject_claims
+    BEGIN
+      SELECT RAISE(ABORT, 'Marketing audit artifact subject claims are immutable');
+    END;
   `);
 }
 
@@ -1628,7 +1833,7 @@ function migrateOrganizationSchemaV4ToV5(database: NodeSqlite.DatabaseSync): voi
       .prepare(
         "INSERT INTO auldric_organization_schema_migrations(version, applied_at) VALUES (?, ?)",
       )
-      .run(ORGANIZATION_SCHEMA_VERSION, "schema-v5-artifact-revision-references");
+      .run(ORGANIZATION_SCHEMA_VERSION, "schema-v5-audit-artifact-revision-aggregates");
     verifyOrganizationSchemaV5(database);
   });
 }

@@ -12,6 +12,7 @@ import {
 } from "./canonical.ts";
 import {
   MarketingActorId,
+  MarketingAuditAggregateId,
   MarketingRoleAtAction,
   MarketingWorkspaceSelection,
 } from "./identity.ts";
@@ -29,6 +30,7 @@ export type MarketingReviewState = typeof MarketingReviewState.Type;
 export const MarketingReviewAction = Schema.Literals([
   "request-review",
   "request-changes",
+  "resubmit",
   "complete-review",
 ]);
 export type MarketingReviewAction = typeof MarketingReviewAction.Type;
@@ -60,10 +62,31 @@ export function normalizeMarketingAuditRationale(value: string): MarketingAuditR
 export const MarketingArtifactRevisionSubject = MarketingArtifactRevisionReference;
 export type MarketingArtifactRevisionSubject = typeof MarketingArtifactRevisionSubject.Type;
 
+export const MarketingAuditAggregateVersion = Schema.Int.check(Schema.isGreaterThan(0)).pipe(
+  Schema.brand("MarketingAuditAggregateVersion"),
+);
+export type MarketingAuditAggregateVersion = typeof MarketingAuditAggregateVersion.Type;
+
+export const MarketingAuditTransitionReference = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("review"), reference: MarketingReviewRevisionReference }),
+  Schema.Struct({
+    kind: Schema.Literal("decision"),
+    reference: MarketingDecisionRevisionReference,
+  }),
+]);
+export type MarketingAuditTransitionReference = typeof MarketingAuditTransitionReference.Type;
+
 const TransitionCommon = {
   format: Schema.Literal("auldric-marketing-audit-v1"),
+  aggregateId: MarketingAuditAggregateId,
+  aggregateVersion: MarketingAuditAggregateVersion,
   subject: MarketingArtifactRevisionSubject,
   rationale: MarketingAuditRationale,
+};
+
+const ContinuedTransitionCommon = {
+  ...TransitionCommon,
+  previousTransition: MarketingAuditTransitionReference,
 };
 
 export const MarketingReviewTransitionPayload = Schema.Union([
@@ -82,9 +105,19 @@ export const MarketingReviewTransitionPayload = Schema.Union([
     capacity: Schema.Literal("reviewer"),
     beforeState: Schema.Literal("in-review"),
     afterState: Schema.Literal("changes-requested"),
+    previousTransition: MarketingAuditTransitionReference,
   }),
   Schema.Struct({
-    ...TransitionCommon,
+    ...ContinuedTransitionCommon,
+    kind: Schema.Literal("review-transition"),
+    action: Schema.Literal("resubmit"),
+    capacity: Schema.Literal("author"),
+    beforeState: Schema.Literal("changes-requested"),
+    afterState: Schema.Literal("in-review"),
+    previousSubject: MarketingArtifactRevisionSubject,
+  }),
+  Schema.Struct({
+    ...ContinuedTransitionCommon,
     kind: Schema.Literal("review-transition"),
     action: Schema.Literal("complete-review"),
     capacity: Schema.Literal("reviewer"),
@@ -96,7 +129,7 @@ export type MarketingReviewTransitionPayload = typeof MarketingReviewTransitionP
 
 export const MarketingApprovalTransitionPayload = Schema.Union([
   Schema.Struct({
-    ...TransitionCommon,
+    ...ContinuedTransitionCommon,
     kind: Schema.Literal("approval-transition"),
     action: Schema.Literal("approve"),
     capacity: Schema.Literal("approver"),
@@ -104,7 +137,7 @@ export const MarketingApprovalTransitionPayload = Schema.Union([
     afterState: Schema.Literal("approved"),
   }),
   Schema.Struct({
-    ...TransitionCommon,
+    ...ContinuedTransitionCommon,
     kind: Schema.Literal("approval-transition"),
     action: Schema.Literal("reject"),
     capacity: Schema.Literal("approver"),
@@ -112,7 +145,7 @@ export const MarketingApprovalTransitionPayload = Schema.Union([
     afterState: Schema.Literal("rejected"),
   }),
   Schema.Struct({
-    ...TransitionCommon,
+    ...ContinuedTransitionCommon,
     kind: Schema.Literal("approval-transition"),
     action: Schema.Literal("reopen"),
     capacity: Schema.Literal("approver"),
@@ -127,15 +160,6 @@ export const MarketingAuditTransitionPayload = Schema.Union([
   MarketingApprovalTransitionPayload,
 ]);
 export type MarketingAuditTransitionPayload = typeof MarketingAuditTransitionPayload.Type;
-
-export const MarketingAuditTransitionReference = Schema.Union([
-  Schema.Struct({ kind: Schema.Literal("review"), reference: MarketingReviewRevisionReference }),
-  Schema.Struct({
-    kind: Schema.Literal("decision"),
-    reference: MarketingDecisionRevisionReference,
-  }),
-]);
-export type MarketingAuditTransitionReference = typeof MarketingAuditTransitionReference.Type;
 
 export const MarketingAuditValidationReason = Schema.Literals([
   "invalid_rationale",
@@ -173,10 +197,23 @@ export interface MarketingArtifactAuthorshipReceipt extends MarketingActorAtActi
   readonly kind: "artifact-authorship";
   readonly capacity: "author";
   readonly subject: MarketingArtifactRevisionSubject;
+  readonly verification: "canonical-read-back";
+}
+
+export interface MarketingUnverifiedArtifactAuthorshipDisplay extends MarketingActorAtAction {
+  readonly kind: "artifact-authorship-display";
+  readonly capacity: "author";
+  readonly subject: MarketingArtifactRevisionSubject;
+  readonly verification: "unverified-display";
 }
 
 interface MarketingTransitionReceiptCommon extends MarketingActorAtAction {
+  readonly verification: "canonical-read-back";
+  readonly aggregateId: MarketingAuditAggregateId;
+  readonly aggregateVersion: MarketingAuditAggregateVersion;
   readonly subject: MarketingArtifactRevisionSubject;
+  readonly previousSubject?: MarketingArtifactRevisionSubject;
+  readonly previousTransition?: MarketingAuditTransitionReference;
   readonly rationale: MarketingAuditRationale;
   readonly sourceLineage: ReadonlyArray<MarketingSourceLineageReference>;
 }
@@ -186,7 +223,7 @@ export interface MarketingReviewTransitionReceipt extends MarketingTransitionRec
   readonly capacity: "author" | "reviewer";
   readonly review: MarketingReviewRevisionReference;
   readonly action: MarketingReviewAction;
-  readonly beforeState: "draft" | "in-review";
+  readonly beforeState: "draft" | "in-review" | "changes-requested";
   readonly afterState: "in-review" | "changes-requested" | "reviewed";
 }
 
@@ -207,7 +244,16 @@ export interface MarketingDecisionProvenanceReceipt extends MarketingActorAtActi
   readonly kind: "decision-provenance";
   readonly capacity: "approver";
   readonly decision: MarketingDecisionRevisionReference;
-  readonly approvalProof: "verified" | "historical-only";
+  readonly approvalProof: "verified" | "not-an-approval" | "historical-only";
+  readonly verification: "canonical-read-back";
+}
+
+export interface MarketingUnverifiedDecisionProvenanceDisplay extends MarketingActorAtAction {
+  readonly kind: "decision-provenance-display";
+  readonly capacity: "approver";
+  readonly decision: MarketingDecisionRevisionReference;
+  readonly approvalProof: "unverified" | "historical-only";
+  readonly verification: "unverified-display";
 }
 
 function revisionReference(record: MarketingCanonicalRecord) {
@@ -225,31 +271,33 @@ function actorAtAction(record: MarketingCanonicalRecord): MarketingActorAtAction
   };
 }
 
-export function projectMarketingArtifactAuthorship(
+export function displayMarketingArtifactAuthorship(
   record: MarketingCanonicalRecord,
-): MarketingArtifactAuthorshipReceipt {
+): MarketingUnverifiedArtifactAuthorshipDisplay {
   if (record.object.kind !== "artifact") {
     throw new MarketingAuditValidationError({ reason: "canonical_record_kind_mismatch" });
   }
   return {
-    kind: "artifact-authorship",
+    kind: "artifact-authorship-display",
     capacity: "author",
     subject: { artifactId: record.object.id, revision: revisionReference(record) },
+    verification: "unverified-display",
     ...actorAtAction(record),
   };
 }
 
-export function projectMarketingDecisionProvenance(
+export function displayMarketingDecisionProvenance(
   record: MarketingCanonicalRecord,
-): MarketingDecisionProvenanceReceipt {
+): MarketingUnverifiedDecisionProvenanceDisplay {
   if (record.object.kind !== "decision") {
     throw new MarketingAuditValidationError({ reason: "canonical_record_kind_mismatch" });
   }
   return {
-    kind: "decision-provenance",
+    kind: "decision-provenance-display",
     capacity: "approver",
     decision: { decisionId: record.object.id, revision: revisionReference(record) },
-    approvalProof: record.actorRole === "approver" ? "verified" : "historical-only",
+    approvalProof: record.actorRole === "legacy-unrecorded" ? "historical-only" : "unverified",
+    verification: "unverified-display",
     ...actorAtAction(record),
   };
 }
@@ -261,7 +309,7 @@ export type MarketingCurrentMemberDisplay =
 export interface MarketingHistoricalActorDisplay extends MarketingActorAtAction {
   readonly label: string;
   readonly membership: "current" | "former-or-unavailable";
-  readonly approvalProof: "eligible" | "historical-only";
+  readonly approvalProof: "canonical-read-back" | "historical-only" | "unverified";
 }
 
 export interface MarketingHistoricalActorDisplayResolver<RequestAuthority, E = never> {
@@ -278,7 +326,9 @@ export function makeMarketingHistoricalActorDisplay<RequestAuthority, E>(
   return (input: {
     readonly requestAuthority: RequestAuthority;
     readonly selection: MarketingWorkspaceSelection;
-    readonly provenance: MarketingActorAtAction;
+    readonly provenance: MarketingActorAtAction & {
+      readonly verification?: "canonical-read-back" | "unverified-display";
+    };
   }): Effect.Effect<MarketingHistoricalActorDisplay, E> =>
     resolver
       .resolveCurrentMember({
@@ -295,7 +345,11 @@ export function makeMarketingHistoricalActorDisplay<RequestAuthority, E>(
               : "Former or unavailable teammate",
           membership: member.state === "current" ? "current" : "former-or-unavailable",
           approvalProof:
-            input.provenance.actorRole === "legacy-unrecorded" ? "historical-only" : "eligible",
+            input.provenance.actorRole === "legacy-unrecorded"
+              ? "historical-only"
+              : input.provenance.verification === "canonical-read-back"
+                ? "canonical-read-back"
+                : "unverified",
         })),
       );
 }

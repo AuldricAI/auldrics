@@ -90,6 +90,11 @@ export const MarketingCanonicalRevisionId = makeMarketingIdentifier("mcrv_").pip
 );
 export type MarketingCanonicalRevisionId = typeof MarketingCanonicalRevisionId.Type;
 
+export const MarketingAuditAggregateId = makeMarketingIdentifier("maud_").pipe(
+  Schema.brand("MarketingAuditAggregateId"),
+);
+export type MarketingAuditAggregateId = typeof MarketingAuditAggregateId.Type;
+
 export const MarketingT3ReferenceBindingId = makeMarketingIdentifier("mt3r_").pipe(
   Schema.brand("MarketingT3ReferenceBindingId"),
 );

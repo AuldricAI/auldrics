@@ -20,8 +20,8 @@ import {
 import {
   makeMarketingHistoricalActorDisplay,
   normalizeMarketingAuditRationale,
-  projectMarketingArtifactAuthorship,
-  projectMarketingDecisionProvenance,
+  displayMarketingArtifactAuthorship,
+  displayMarketingDecisionProvenance,
 } from "./provenance.ts";
 
 function uuid(suffix: number): string {
@@ -59,17 +59,18 @@ function canonicalRecord(kind: "artifact" | "decision", legacy = false): Marketi
 }
 
 describe("Marketing provenance projections", () => {
-  it("normalizes rationale and derives artifact authorship only from canonical read-back", () => {
+  it("normalizes rationale and labels plain-record authorship as unverified display", () => {
     assert.equal(normalizeMarketingAuditRationale("  Cafe\u0301\r\nreason  "), "Café\nreason");
     const record = canonicalRecord("artifact");
-    const receipt = projectMarketingArtifactAuthorship(record);
+    const receipt = displayMarketingArtifactAuthorship(record);
     assert.deepEqual(receipt, {
-      kind: "artifact-authorship",
+      kind: "artifact-authorship-display",
       capacity: "author",
       subject: {
         artifactId: record.object.id,
         revision: { revisionId: record.revisionId, version: record.version },
       },
+      verification: "unverified-display",
       actorId: record.actorId,
       actorRole: record.actorRole,
       occurredAt: record.updatedAt,
@@ -78,9 +79,9 @@ describe("Marketing provenance projections", () => {
   });
 
   it("never treats legacy-unrecorded decision history as approval proof", () => {
-    const current = projectMarketingDecisionProvenance(canonicalRecord("decision"));
-    const legacy = projectMarketingDecisionProvenance(canonicalRecord("decision", true));
-    assert.equal(current.approvalProof, "verified");
+    const current = displayMarketingDecisionProvenance(canonicalRecord("decision"));
+    const legacy = displayMarketingDecisionProvenance(canonicalRecord("decision", true));
+    assert.equal(current.approvalProof, "unverified");
     assert.equal(legacy.approvalProof, "historical-only");
   });
 
@@ -89,7 +90,7 @@ describe("Marketing provenance projections", () => {
     () =>
       Effect.gen(function* () {
         const record = canonicalRecord("decision", true);
-        const provenance = projectMarketingDecisionProvenance(record);
+        const provenance = displayMarketingDecisionProvenance(record);
         const selection = {
           organizationId: MarketingOrganizationId.make(`morg_${uuid(6)}`),
           projectId: MarketingProjectId.make(`mprj_${uuid(7)}`),

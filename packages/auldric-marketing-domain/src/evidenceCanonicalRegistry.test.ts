@@ -5,6 +5,7 @@ import {
   MarketingCanonicalKey,
   MarketingCanonicalRegistryKey,
   MarketingCanonicalVersion,
+  MarketingExpectedVersion,
   type MarketingCanonicalSchemaReference,
 } from "./canonical.ts";
 import type {
@@ -39,9 +40,11 @@ function context(
     canonicalKey: MarketingCanonicalKey.make(
       kind === "source" ? "evidence/source/research" : "evidence/fact/research",
     ),
+    expectedVersion: MarketingExpectedVersion.make(0),
     schema,
     scope: {},
     sourceLineage: [],
+    artifactReferences: [],
     reviewReferences: [],
     decisionReferences: [],
   };

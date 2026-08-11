@@ -33,9 +33,11 @@ provider, prompt, transport, or client integration is claimed here.
   workspace-wide canonical-key uniqueness. Schema v4 adds immutable role-at-action receipts;
   migrated pre-v4 revisions use
   `legacy-unrecorded`; migration never invents a historical viewer or privileged role.
-- Organization schema v5 adds exact artifact-revision references for audit records. Their target
-  kind and composite revision identity are checked, their rows are immutable, and the existing
-  child seal covers them without rewriting historical seal values.
+- Organization schema v5 adds exact artifact-revision references for audit records plus a
+  workspace-scoped, monotonic review/decision aggregate head and permanent artifact-revision
+  claims. Reference and claim targets require an exact artifact revision, reference rows are
+  immutable and sealed, and migration neither fabricates audit history nor rewrites historical
+  seal values.
 - A server-held recovery capability binds one exact workspace and actor. It can promote that active
   actor only when a migrated organization has zero active approvers. Ordinary principals cannot
   invoke recovery, and demoting or revoking the final active approver fails closed.
@@ -68,8 +70,6 @@ provider, prompt, transport, or client integration is claimed here.
 
 This is canonical persistence, conflict, read-back, and authorization infrastructure. It is not
 proof that a production invitation flow, Marketing RPC/UI, general full-text search, rendered or
-share export, #11 full consequential audit, #18 Day 0 kernel, or #19 workflow/artifact catalogs
-exist. The separate implemented #9 package boundary is described below.
 share export, a production #11 audit consumer, #18 Day 0 kernel, or #19 workflow/artifact catalogs
 exist. The separate implemented #9 package boundary is described below.
 

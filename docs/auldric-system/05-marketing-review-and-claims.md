@@ -2,11 +2,13 @@
 
 ## Review and provenance target
 
-Every canonical Marketing decision, artifact revision, review transition, and approval records an
-immutable actor reference, role, timestamp, object version, source lineage, rationale, and before/
-after state. Author, reviewer, and approver remain distinct. Revocation prevents future action but
-does not rewrite policy-safe historical provenance. Missing identity or authorization cannot produce
-an unattributed review or approval.
+Every canonical Marketing decision and artifact revision records an immutable actor reference,
+role, timestamp, and object version. Consequential review and approval transitions also bind exact
+artifact and prior-transition references, source lineage, rationale, and before/after state. Author,
+reviewer, and approver are structurally distinct capacities and receipts; one authorized role may
+hold several capacities. Revocation prevents future action but does not rewrite policy-safe
+historical provenance. Missing identity or authorization cannot produce an unattributed review or
+approval.
 
 T3 continues to own ordinary message authorship, Dev commands, tool approvals, and runtime receipts.
 Auldric does not create a parallel generic command, identity, or execution audit system.
@@ -17,15 +19,25 @@ The Marketing domain now defines one exhaustive review policy:
 
 - an author requests review from `draft` to `in-review`;
 - a reviewer requests changes or completes review from `in-review`;
+- an author resubmits an exact replacement artifact revision from `changes-requested` to
+  `in-review`, retaining the preceding change request and old subject;
 - an approver approves or rejects from `reviewed`, and may reopen an approved or rejected subject;
 - roles may hold multiple capacities; the policy does not invent separation-of-duties rules.
 
-Review and approval transitions target one exact immutable artifact revision. They persist through
-the canonical organization store with exact prior-transition and source references, expected
-versions, idempotency, normalized rationale, and schema v5 child seals. Actor, role-at-action, and
-time come only from the authorized canonical database read-back. A revoked identity therefore
-cannot finish a read-then-write operation, and missing identity cannot leave an unattributed
-approval.
+Review and approval transitions target one exact immutable artifact revision. A subject-scoped
+aggregate serializes review and decision objects behind one exact predecessor and monotonic
+version. The aggregate head, permanent old/new subject claims, canonical revision, idempotency
+receipt, and role receipt commit in one immediate transaction. Stale or concurrent forks therefore
+cannot approve by selecting a new decision ID. Audit schema keys are reserved by the canonical
+store and require a module-private service capability, so neither the exported registry handler nor
+a generic canonical write can mint a transition.
+
+Transitions persist with exact prior-transition and source references, expected object versions,
+idempotency, normalized rationale, and schema v5 child seals. Actor, role-at-action, and time come
+only from the authorized canonical database read-back. Verified artifact authorship and decision
+provenance require an authority-bound exact store read; a caller-provided record can produce only
+an explicitly unverified display. A revoked identity therefore cannot finish a read-then-write
+operation, and missing identity cannot leave an unattributed approval.
 
 Historical records retain only the opaque Marketing actor ID, role-at-action, and immutable time.
 A current teammate label is an injected display projection, not stored identity truth. Revoked,

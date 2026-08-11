@@ -1,6 +1,7 @@
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
+import { bindMarketingAuditCanonicalContext } from "./auditCanonicalAccess.ts";
 import {
   MARKETING_APPROVAL_TRANSITION_SCHEMA,
   MARKETING_REVIEW_TRANSITION_SCHEMA,
@@ -14,11 +15,19 @@ import {
 } from "./canonical.ts";
 import type { MarketingCanonicalRegistryWriteContext } from "./canonicalStore.ts";
 import {
+  MARKETING_EVIDENCE_SOURCE_STATE_SCHEMA,
+  makeMarketingCanonicalRegistryWithSchemaHandlers,
+  marketingEvidenceCanonicalSchemaHandler,
+} from "./evidenceCanonicalRegistry.ts";
+import {
   MarketingArtifactId,
+  MarketingAuditAggregateId,
   MarketingCanonicalRevisionId,
   MarketingDecisionId,
   MarketingReviewId,
+  MarketingSourceId,
 } from "./identity.ts";
+import { MarketingAuditAggregateVersion } from "./provenance.ts";
 
 function uuid(suffix: number): string {
   return `923e4567-e89b-42d3-a456-${String(suffix).padStart(12, "0")}`;
@@ -31,6 +40,8 @@ const subject = {
     version: MarketingCanonicalVersion.make(1),
   },
 };
+
+const aggregateId = MarketingAuditAggregateId.make(`maud_${uuid(7)}`);
 
 function context(
   kind: "review" | "decision",
@@ -54,27 +65,42 @@ function context(
   };
 }
 
+function trustedInitialContext(): MarketingCanonicalRegistryWriteContext {
+  const value = context("review", MARKETING_REVIEW_TRANSITION_SCHEMA);
+  bindMarketingAuditCanonicalContext(value, {
+    aggregateId,
+    expectedAggregateVersion: 0,
+    beforeState: "draft",
+    afterState: "in-review",
+    subject,
+    object: value.object as Extract<typeof value.object, { readonly kind: "review" }>,
+  });
+  return value;
+}
+
 describe("Marketing audit canonical schema handler", () => {
   it.effect("normalizes a valid author transition and strips caller attribution fields", () =>
     Effect.gen(function* () {
-      const result = yield* marketingAuditCanonicalSchemaHandler.validatePayload(
-        context("review", MARKETING_REVIEW_TRANSITION_SCHEMA),
-        {
-          format: "auldric-marketing-audit-v1",
-          kind: "review-transition",
-          action: "request-review",
-          capacity: "author",
-          beforeState: "draft",
-          afterState: "in-review",
-          subject,
-          rationale: "  Cafe\u0301\rwhy  ",
-          actorId: "caller-controlled",
-          actorRole: "approver",
-          occurredAt: "1900-01-01T00:00:00.000Z",
-        },
-      );
+      const trustedContext = trustedInitialContext();
+      const result = yield* marketingAuditCanonicalSchemaHandler.validatePayload(trustedContext, {
+        format: "auldric-marketing-audit-v1",
+        aggregateId,
+        aggregateVersion: MarketingAuditAggregateVersion.make(1),
+        kind: "review-transition",
+        action: "request-review",
+        capacity: "author",
+        beforeState: "draft",
+        afterState: "in-review",
+        subject,
+        rationale: "  Cafe\u0301\rwhy  ",
+        actorId: "caller-controlled",
+        actorRole: "approver",
+        occurredAt: "1900-01-01T00:00:00.000Z",
+      });
       assert.deepEqual(result, {
         format: "auldric-marketing-audit-v1",
+        aggregateId,
+        aggregateVersion: MarketingAuditAggregateVersion.make(1),
         kind: "review-transition",
         action: "request-review",
         capacity: "author",
@@ -84,10 +110,7 @@ describe("Marketing audit canonical schema handler", () => {
         rationale: "Café\nwhy",
       });
       assert.deepEqual(
-        yield* marketingAuditCanonicalSchemaHandler.projectFacts(
-          context("review", MARKETING_REVIEW_TRANSITION_SCHEMA),
-          result,
-        ),
+        yield* marketingAuditCanonicalSchemaHandler.projectFacts(trustedContext, result),
         [],
       );
     }),
@@ -99,6 +122,8 @@ describe("Marketing audit canonical schema handler", () => {
       Effect.gen(function* () {
         const payload = {
           format: "auldric-marketing-audit-v1",
+          aggregateId,
+          aggregateVersion: MarketingAuditAggregateVersion.make(1),
           kind: "review-transition",
           action: "request-review",
           capacity: "author",
@@ -108,7 +133,7 @@ describe("Marketing audit canonical schema handler", () => {
           rationale: "Ready for review",
         } as const;
         const wrongSubject = {
-          ...context("review", MARKETING_REVIEW_TRANSITION_SCHEMA),
+          ...trustedInitialContext(),
           artifactReferences: [],
         };
         const subjectFailure = yield* Effect.result(
@@ -156,6 +181,8 @@ describe("Marketing audit canonical schema handler", () => {
       const approvalContext = context("decision", MARKETING_APPROVAL_TRANSITION_SCHEMA);
       const approval = {
         format: "auldric-marketing-audit-v1",
+        aggregateId,
+        aggregateVersion: MarketingAuditAggregateVersion.make(3),
         kind: "approval-transition",
         action: "approve",
         capacity: "approver",
@@ -177,15 +204,83 @@ describe("Marketing audit canonical schema handler", () => {
           version: MarketingCanonicalVersion.make(2),
         },
       };
+      const previousTransition = { kind: "review", reference: reviewReference } as const;
+      const trustedApprovalContext = {
+        ...approvalContext,
+        reviewReferences: [reviewReference],
+      };
+      bindMarketingAuditCanonicalContext(trustedApprovalContext, {
+        aggregateId,
+        expectedAggregateVersion: 2,
+        beforeState: "reviewed",
+        afterState: "approved",
+        subject,
+        previousTransition,
+        object: trustedApprovalContext.object as Extract<
+          typeof trustedApprovalContext.object,
+          { readonly kind: "decision" }
+        >,
+      });
       assert.equal(
         (yield* Effect.result(
-          marketingAuditCanonicalSchemaHandler.validatePayload(
-            { ...approvalContext, reviewReferences: [reviewReference] },
-            approval,
-          ),
+          marketingAuditCanonicalSchemaHandler.validatePayload(trustedApprovalContext, {
+            ...approval,
+            previousTransition,
+          }),
         ))._tag,
         "Success",
       );
+    }),
+  );
+
+  it.effect("coexists with the evidence handler in either registration order", () =>
+    Effect.gen(function* () {
+      const evidenceContext: MarketingCanonicalRegistryWriteContext = {
+        object: { kind: "source", id: MarketingSourceId.make(`msrc_${uuid(8)}`) },
+        canonicalKey: MarketingCanonicalKey.make("evidence/source/audit-coexistence"),
+        expectedVersion: MarketingExpectedVersion.make(0),
+        schema: MARKETING_EVIDENCE_SOURCE_STATE_SCHEMA,
+        scope: {},
+        sourceLineage: [],
+        artifactReferences: [],
+        reviewReferences: [],
+        decisionReferences: [],
+      };
+      const evidencePayload = {
+        adapterKey: "evidence/test-adapter",
+        capability: { state: "available" },
+        access: { state: "authorized" },
+        import: { state: "not-required" },
+        index: { state: "not-required" },
+        freshness: { state: "current", checkedAt: "2035-01-02T03:04:05.000Z" },
+        observedAt: "2035-01-02T03:04:05.000Z",
+      } as const;
+      const auditPayload = {
+        format: "auldric-marketing-audit-v1",
+        aggregateId,
+        aggregateVersion: MarketingAuditAggregateVersion.make(1),
+        kind: "review-transition",
+        action: "request-review",
+        capacity: "author",
+        beforeState: "draft",
+        afterState: "in-review",
+        subject,
+        rationale: "Handler order is irrelevant",
+      } as const;
+      for (const handlers of [
+        [marketingEvidenceCanonicalSchemaHandler, marketingAuditCanonicalSchemaHandler],
+        [marketingAuditCanonicalSchemaHandler, marketingEvidenceCanonicalSchemaHandler],
+      ]) {
+        const registry = makeMarketingCanonicalRegistryWithSchemaHandlers({ handlers });
+        assert.deepEqual(
+          yield* registry.validatePayload(evidenceContext, evidencePayload),
+          evidencePayload,
+        );
+        assert.deepEqual(
+          yield* registry.validatePayload(trustedInitialContext(), auditPayload),
+          auditPayload,
+        );
+      }
     }),
   );
 });

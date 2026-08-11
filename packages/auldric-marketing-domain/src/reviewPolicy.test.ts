@@ -28,6 +28,13 @@ describe("Marketing review transition policy", () => {
         afterState: "changes-requested",
         objectKind: "review",
       },
+      resubmit: {
+        action: "resubmit",
+        capacity: "author",
+        beforeStates: ["changes-requested"],
+        afterState: "in-review",
+        objectKind: "review",
+      },
       "complete-review": {
         action: "complete-review",
         capacity: "reviewer",

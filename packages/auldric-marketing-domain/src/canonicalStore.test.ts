@@ -359,6 +359,16 @@ function makeStores(
 
 function restoreExactV4Schema(database: NodeSqlite.DatabaseSync): void {
   database.exec(`
+    DROP TRIGGER auldric_marketing_audit_subject_claims_immutable_delete;
+    DROP TRIGGER auldric_marketing_audit_subject_claims_immutable_update;
+    DROP TRIGGER auldric_marketing_audit_subject_claims_validate_insert;
+    DROP INDEX auldric_marketing_audit_subject_claims_aggregate;
+    DROP TABLE auldric_marketing_audit_subject_claims;
+    DROP TRIGGER auldric_marketing_audit_aggregate_heads_immutable_delete;
+    DROP TRIGGER auldric_marketing_audit_aggregate_heads_validate_insert;
+    DROP TRIGGER auldric_marketing_audit_aggregate_heads_validate_target_update;
+    DROP TRIGGER auldric_marketing_audit_aggregate_heads_validate_update;
+    DROP TABLE auldric_marketing_audit_aggregate_heads;
     DROP TRIGGER auldric_canonical_artifact_references_immutable_delete;
     DROP TRIGGER auldric_canonical_artifact_references_immutable_update;
     DROP TRIGGER auldric_canonical_artifact_references_reject_non_artifact;
@@ -1264,6 +1274,19 @@ describe("canonical Marketing organization store", () => {
       const artifactReferences = v5
         .prepare("SELECT COUNT(*) AS count FROM auldric_canonical_artifact_revision_references")
         .get() as unknown as { readonly count: number };
+      const auditTables = v5
+        .prepare(
+          `SELECT name FROM sqlite_master
+           WHERE type = 'table' AND name LIKE 'auldric_marketing_audit_%'
+           ORDER BY name`,
+        )
+        .all();
+      const auditHeads = v5
+        .prepare("SELECT COUNT(*) AS count FROM auldric_marketing_audit_aggregate_heads")
+        .get() as unknown as { readonly count: number };
+      const auditClaims = v5
+        .prepare("SELECT COUNT(*) AS count FROM auldric_marketing_audit_subject_claims")
+        .get() as unknown as { readonly count: number };
       v5.close();
       assert.deepEqual(after, before);
       assert.deepEqual(versions, [
@@ -1274,6 +1297,12 @@ describe("canonical Marketing organization store", () => {
         { version: 5 },
       ]);
       assert.equal(artifactReferences.count, 0);
+      assert.deepEqual(auditTables, [
+        { name: "auldric_marketing_audit_aggregate_heads" },
+        { name: "auldric_marketing_audit_subject_claims" },
+      ]);
+      assert.equal(auditHeads.count, 0);
+      assert.equal(auditClaims.count, 0);
     }),
   );
 
@@ -2355,6 +2384,16 @@ describe("canonical Marketing organization store", () => {
       const databasePath = organizationWorkspaceDatabasePath(root, owner.selection.organizationId);
       const database = new NodeSqlite.DatabaseSync(databasePath);
       database.exec(`
+        DROP TRIGGER auldric_marketing_audit_subject_claims_immutable_delete;
+        DROP TRIGGER auldric_marketing_audit_subject_claims_immutable_update;
+        DROP TRIGGER auldric_marketing_audit_subject_claims_validate_insert;
+        DROP INDEX auldric_marketing_audit_subject_claims_aggregate;
+        DROP TABLE auldric_marketing_audit_subject_claims;
+        DROP TRIGGER auldric_marketing_audit_aggregate_heads_immutable_delete;
+        DROP TRIGGER auldric_marketing_audit_aggregate_heads_validate_insert;
+        DROP TRIGGER auldric_marketing_audit_aggregate_heads_validate_target_update;
+        DROP TRIGGER auldric_marketing_audit_aggregate_heads_validate_update;
+        DROP TABLE auldric_marketing_audit_aggregate_heads;
         DROP TRIGGER auldric_canonical_artifact_references_immutable_delete;
         DROP TRIGGER auldric_canonical_artifact_references_immutable_update;
         DROP TRIGGER auldric_canonical_artifact_references_reject_non_artifact;

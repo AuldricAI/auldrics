@@ -2,53 +2,37 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import {
+  MARKETING_APPROVAL_TRANSITION_SCHEMA_KEY,
+  MARKETING_AUDIT_SCHEMA_VERSION,
+  MARKETING_REVIEW_TRANSITION_SCHEMA_KEY,
+  marketingAuditCanonicalContextPlan,
+} from "./auditCanonicalAccess.ts";
+import {
   type MarketingCanonicalJson,
-  type MarketingCanonicalObjectKind,
-  type MarketingCanonicalProjectionFact,
   MarketingCanonicalRegistryKey,
   type MarketingCanonicalSchemaReference,
   MarketingCanonicalVersion,
 } from "./canonical.ts";
 import { MarketingCanonicalValidationError } from "./canonicalErrors.ts";
 import type { MarketingCanonicalRegistryWriteContext } from "./canonicalStore.ts";
+import type { MarketingCanonicalSchemaHandler } from "./evidenceCanonicalRegistry.ts";
 import {
   MarketingApprovalTransitionPayload,
+  type MarketingAuditTransitionReference,
   type MarketingAuditTransitionPayload,
   MarketingReviewTransitionPayload,
   normalizeMarketingAuditRationale,
 } from "./provenance.ts";
 
 export const MARKETING_REVIEW_TRANSITION_SCHEMA: MarketingCanonicalSchemaReference = {
-  key: MarketingCanonicalRegistryKey.make("audit/review-transition"),
-  version: MarketingCanonicalVersion.make(1),
+  key: MarketingCanonicalRegistryKey.make(MARKETING_REVIEW_TRANSITION_SCHEMA_KEY),
+  version: MarketingCanonicalVersion.make(MARKETING_AUDIT_SCHEMA_VERSION),
 };
 
 export const MARKETING_APPROVAL_TRANSITION_SCHEMA: MarketingCanonicalSchemaReference = {
-  key: MarketingCanonicalRegistryKey.make("audit/approval-transition"),
-  version: MarketingCanonicalVersion.make(1),
+  key: MarketingCanonicalRegistryKey.make(MARKETING_APPROVAL_TRANSITION_SCHEMA_KEY),
+  version: MarketingCanonicalVersion.make(MARKETING_AUDIT_SCHEMA_VERSION),
 };
-
-interface MarketingAuditCanonicalSchemaRegistration {
-  readonly schema: MarketingCanonicalSchemaReference;
-  readonly objectKind: MarketingCanonicalObjectKind;
-}
-
-/** Structurally matches #9's stable MarketingCanonicalSchemaHandler boundary. */
-interface MarketingAuditCanonicalSchemaHandler {
-  readonly namespace: string;
-  readonly registrations: ReadonlyArray<MarketingAuditCanonicalSchemaRegistration>;
-  readonly validatePayload: (
-    context: MarketingCanonicalRegistryWriteContext,
-    payload: MarketingCanonicalJson,
-  ) => Effect.Effect<MarketingCanonicalJson, MarketingCanonicalValidationError>;
-  readonly projectFacts: (
-    context: MarketingCanonicalRegistryWriteContext,
-    payload: MarketingCanonicalJson,
-  ) => Effect.Effect<
-    ReadonlyArray<MarketingCanonicalProjectionFact>,
-    MarketingCanonicalValidationError
-  >;
-}
 
 function schemaText(reference: MarketingCanonicalSchemaReference): string {
   return `${reference.key}@${reference.version}`;
@@ -69,8 +53,10 @@ function sameSchema(
 }
 
 function normalizedPayload(payload: MarketingAuditTransitionPayload): MarketingCanonicalJson {
-  return {
+  const common = {
     format: payload.format,
+    aggregateId: payload.aggregateId,
+    aggregateVersion: payload.aggregateVersion,
     kind: payload.kind,
     action: payload.action,
     capacity: payload.capacity,
@@ -79,6 +65,15 @@ function normalizedPayload(payload: MarketingAuditTransitionPayload): MarketingC
     subject: payload.subject,
     rationale: normalizeMarketingAuditRationale(payload.rationale),
   };
+  if (payload.action === "request-review") return common;
+  if (payload.action === "resubmit") {
+    return {
+      ...common,
+      previousSubject: payload.previousSubject,
+      previousTransition: payload.previousTransition,
+    };
+  }
+  return { ...common, previousTransition: payload.previousTransition };
 }
 
 function normalizeRationaleCandidate(payload: MarketingCanonicalJson): MarketingCanonicalJson {
@@ -94,13 +89,42 @@ function exactSubject(
   context: MarketingCanonicalRegistryWriteContext,
   payload: MarketingAuditTransitionPayload,
 ): boolean {
-  const reference = context.artifactReferences[0];
+  const references = context.artifactReferences;
+  const reference = references.at(-1);
+  const expectedCount = payload.action === "resubmit" ? 2 : 1;
+  const previousMatches =
+    payload.action !== "resubmit" ||
+    (references[0] !== undefined && sameSubject(references[0], payload.previousSubject));
   return (
-    context.artifactReferences.length === 1 &&
+    references.length === expectedCount &&
     reference !== undefined &&
-    reference.artifactId === payload.subject.artifactId &&
-    reference.revision.revisionId === payload.subject.revision.revisionId &&
-    reference.revision.version === payload.subject.revision.version
+    sameSubject(reference, payload.subject) &&
+    previousMatches
+  );
+}
+
+function sameSubject(
+  left: MarketingAuditTransitionPayload["subject"],
+  right: MarketingAuditTransitionPayload["subject"],
+): boolean {
+  return (
+    left.artifactId === right.artifactId &&
+    left.revision.revisionId === right.revision.revisionId &&
+    left.revision.version === right.revision.version
+  );
+}
+
+function sameTransitionReference(
+  left: MarketingAuditTransitionReference,
+  right: MarketingAuditTransitionReference,
+): boolean {
+  return (
+    left.kind === right.kind &&
+    left.reference.revision.revisionId === right.reference.revision.revisionId &&
+    left.reference.revision.version === right.reference.revision.version &&
+    (left.kind === "review"
+      ? right.kind === "review" && left.reference.reviewId === right.reference.reviewId
+      : right.kind === "decision" && left.reference.decisionId === right.reference.decisionId)
   );
 }
 
@@ -113,36 +137,40 @@ function validPriorTransitionReference(
   payload: MarketingAuditTransitionPayload,
 ): boolean {
   if (payload.action === "request-review") {
-    return context.expectedVersion === 0 && transitionReferenceCount(context) === 0;
+    return transitionReferenceCount(context) === 0;
   }
   if (transitionReferenceCount(context) !== 1) return false;
-  switch (payload.action) {
-    case "request-changes":
-    case "complete-review": {
-      if (context.expectedVersion === 0) return false;
-      const review = context.reviewReferences[0];
-      return (
-        context.decisionReferences.length === 1 ||
-        (review !== undefined &&
-          context.object.kind === "review" &&
-          review.reviewId === context.object.id &&
-          Number(review.revision.version) === Number(context.expectedVersion))
-      );
-    }
-    case "approve":
-    case "reject":
-      return context.expectedVersion === 0 && context.reviewReferences.length === 1;
-    case "reopen": {
-      const decision = context.decisionReferences[0];
-      return (
-        context.expectedVersion !== 0 &&
-        decision !== undefined &&
-        context.object.kind === "decision" &&
-        decision.decisionId === context.object.id &&
-        Number(decision.revision.version) === Number(context.expectedVersion)
-      );
-    }
-  }
+  const actual = context.reviewReferences[0]
+    ? ({ kind: "review", reference: context.reviewReferences[0] } as const)
+    : context.decisionReferences[0]
+      ? ({ kind: "decision", reference: context.decisionReferences[0] } as const)
+      : undefined;
+  return actual !== undefined && sameTransitionReference(actual, payload.previousTransition);
+}
+
+function exactTrustedPlan(
+  context: MarketingCanonicalRegistryWriteContext,
+  payload: MarketingAuditTransitionPayload,
+): boolean {
+  const plan = marketingAuditCanonicalContextPlan(context);
+  if (plan === undefined) return false;
+  return (
+    plan.object.kind === context.object.kind &&
+    plan.object.id === context.object.id &&
+    plan.aggregateId === payload.aggregateId &&
+    plan.expectedAggregateVersion + 1 === payload.aggregateVersion &&
+    plan.beforeState === payload.beforeState &&
+    plan.afterState === payload.afterState &&
+    sameSubject(plan.subject, payload.subject) &&
+    (plan.previousSubject === undefined
+      ? payload.action !== "resubmit"
+      : payload.action === "resubmit" &&
+        sameSubject(plan.previousSubject, payload.previousSubject)) &&
+    (plan.previousTransition === undefined
+      ? payload.action === "request-review"
+      : payload.action !== "request-review" &&
+        sameTransitionReference(plan.previousTransition, payload.previousTransition))
+  );
 }
 
 function compatibleContext(
@@ -154,7 +182,8 @@ function compatibleContext(
     context.projection !== undefined ||
     context.sourceLineage.length > 32 ||
     !exactSubject(context, payload) ||
-    !validPriorTransitionReference(context, payload)
+    !validPriorTransitionReference(context, payload) ||
+    !exactTrustedPlan(context, payload)
   ) {
     return false;
   }
@@ -167,7 +196,7 @@ function compatibleContext(
 const decodeReviewPayload = Schema.decodeUnknownEffect(MarketingReviewTransitionPayload);
 const decodeApprovalPayload = Schema.decodeUnknownEffect(MarketingApprovalTransitionPayload);
 
-export const marketingAuditCanonicalSchemaHandler: MarketingAuditCanonicalSchemaHandler = {
+export const marketingAuditCanonicalSchemaHandler: MarketingCanonicalSchemaHandler = {
   namespace: "auldric-marketing-audit-v1",
   registrations: [
     { schema: MARKETING_REVIEW_TRANSITION_SCHEMA, objectKind: "review" },
@@ -199,15 +228,19 @@ export const marketingAuditCanonicalSchemaHandler: MarketingAuditCanonicalSchema
     return Effect.fail(validationFailure("schema_reference_unregistered", context));
   },
   projectFacts: (context, payload) => {
+    const project = (decoded: MarketingAuditTransitionPayload) =>
+      compatibleContext(context, decoded)
+        ? Effect.succeed([])
+        : Effect.fail(validationFailure("projection_fact_invalid", context));
     if (sameSchema(context.schema, MARKETING_REVIEW_TRANSITION_SCHEMA)) {
       return decodeReviewPayload(payload).pipe(
-        Effect.as([]),
+        Effect.flatMap(project),
         Effect.mapError(() => validationFailure("projection_fact_invalid", context)),
       );
     }
     if (sameSchema(context.schema, MARKETING_APPROVAL_TRANSITION_SCHEMA)) {
       return decodeApprovalPayload(payload).pipe(
-        Effect.as([]),
+        Effect.flatMap(project),
         Effect.mapError(() => validationFailure("projection_fact_invalid", context)),
       );
     }

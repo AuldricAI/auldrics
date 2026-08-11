@@ -102,16 +102,23 @@ processes at the same Auldric state root. Coordinators remain registered for the
 that set is bounded by the server's configured Auldric state roots. They are not evicted because a
 factory has no scoped shutdown signal that could prove every older adapter and lease is gone.
 
-Schema v5 adds exact artifact-revision subjects for consequential audit records. Those references
-have a composite revision foreign key, artifact-kind check, immutable-row triggers, and sealed-child
-inclusion. Migration does not fabricate references or rewrite historical seals.
+Schema v5 adds exact artifact-revision subjects for consequential audit records plus one monotonic,
+workspace-scoped aggregate head across review and decision objects. Permanent subject claims keep
+both the old and replacement revisions bound after resubmission. References and claims have exact
+composite revision checks and artifact-kind triggers; reference rows remain immutable sealed
+children. Migration does not fabricate audit heads, claims, or references and does not rewrite
+historical seals.
 
 Issue #11's `makeMarketingAuditService` accepts only opaque request authority, workspace selection,
 canonical IDs and versions, exact artifact and prior-transition references, rationale, source
 lineage, and idempotency. Its state policy derives capacity and before/after state; callers cannot
-provide actor, role, timestamp, or approval attribution. The canonical write revalidates current
-membership and returns the immutable actor/role/time receipt from database read-back. Artifact
-authorship and generic decision provenance are projections of the same #6/#8 canonical records.
+provide actor, role, timestamp, or approval attribution. Resubmission binds the exact prior change
+request and old/new artifact revisions. A module-private write capability reserves the audit schema
+keys, and the canonical transaction checks and advances the exact aggregate predecessor before it
+commits. The canonical write revalidates current membership and returns the immutable
+actor/role/time receipt from database read-back. Verified artifact authorship and generic decision
+provenance require an authority-bound exact canonical read; projections of caller-provided records
+are explicitly unverified displays.
 Historical display preserves the opaque actor reference while resolving a current label only from
 an injected member directory; revoked, deleted, or unavailable actors display as a former or
 unavailable teammate. `legacy-unrecorded` history is never approval proof.

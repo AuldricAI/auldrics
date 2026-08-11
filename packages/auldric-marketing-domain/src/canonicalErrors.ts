@@ -58,6 +58,8 @@ export const MarketingCanonicalConflictReason = Schema.Literals([
   "projection_source_cannot_be_saved_output",
   "projection_target_must_be_saved_output",
   "canonical_write_not_visible",
+  "audit_aggregate_stale",
+  "audit_subject_already_claimed",
 ]);
 export type MarketingCanonicalConflictReason = typeof MarketingCanonicalConflictReason.Type;
 

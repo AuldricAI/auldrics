@@ -33,6 +33,13 @@ export const marketingReviewTransitionPolicy = {
     afterState: "changes-requested",
     objectKind: "review",
   },
+  resubmit: {
+    action: "resubmit",
+    capacity: "author",
+    beforeStates: ["changes-requested"],
+    afterState: "in-review",
+    objectKind: "review",
+  },
   "complete-review": {
     action: "complete-review",
     capacity: "reviewer",
@@ -99,6 +106,7 @@ export function isMarketingReviewAction(
   switch (action) {
     case "request-review":
     case "request-changes":
+    case "resubmit":
     case "complete-review":
       return true;
     case "approve":
