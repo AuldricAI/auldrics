@@ -11,7 +11,6 @@ import {
   normalizeConnectCloudIssuer,
 } from "@t3tools/shared/connectAuth";
 import * as Context from "effect/Context";
-import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -21,7 +20,21 @@ import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
+import {
+  AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET,
+  CLOUD_LINKED_USER_ID,
+  CLOUD_MINT_PUBLIC_KEY,
+  RELAY_ENVIRONMENT_CREDENTIAL_SECRET,
+  RELAY_ISSUER_SECRET,
+  RELAY_URL_SECRET,
+} from "../cloud/config.ts";
 import { migrationManifest } from "../persistence/Migrations.ts";
+import {
+  decodeAuldricConnectLinkEpoch,
+  matchesAuldricConnectLinkEpoch,
+  normalizeAuldricConnectNativeLinkMaterial,
+  type NormalizedAuldricConnectNativeLinkMaterial,
+} from "./AuldricConnectLinkState.ts";
 import * as AuldricMarketingStateRoot from "./AuldricMarketingStateRoot.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import {
@@ -31,7 +44,7 @@ import {
 } from "./utils.ts";
 
 const SCHEMA_NAMESPACE = "auldric-marketing-connect-actor";
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const SIDECAR_FILENAME = "auth-provenance.sqlite";
 const AUTH_SCHEMA_PREFIX = "auldric_marketing_auth_";
 
@@ -42,7 +55,7 @@ const normalizeSql = (value: string) =>
     .trim()
     .toLowerCase();
 
-const tableDefinitions = {
+const legacyTableDefinitions = {
   auldric_marketing_auth_schema: `
     CREATE TABLE auldric_marketing_auth_schema (
       namespace TEXT NOT NULL PRIMARY KEY,
@@ -71,39 +84,84 @@ const tableDefinitions = {
   `,
 } as const;
 
+const tableDefinitions = {
+  auldric_marketing_auth_schema: `
+    CREATE TABLE auldric_marketing_auth_schema (
+      namespace TEXT NOT NULL PRIMARY KEY,
+      version INTEGER NOT NULL,
+      schema_fingerprint TEXT NOT NULL,
+      CHECK (namespace = 'auldric-marketing-connect-actor'),
+      CHECK (version = 2)
+    ) STRICT
+  `,
+  auldric_marketing_auth_cloud_link: `
+    CREATE TABLE auldric_marketing_auth_cloud_link (
+      singleton INTEGER NOT NULL PRIMARY KEY,
+      generation TEXT NOT NULL,
+      relay_url TEXT NOT NULL,
+      issuer TEXT NOT NULL,
+      native_fingerprint TEXT NOT NULL,
+      CHECK (singleton = 1)
+    ) STRICT
+  `,
+  auldric_marketing_auth_session_actor: `
+    CREATE TABLE auldric_marketing_auth_session_actor (
+      session_id TEXT NOT NULL PRIMARY KEY,
+      generation TEXT NOT NULL,
+      signed_carrier TEXT NOT NULL
+    ) STRICT
+  `,
+} as const;
+
 const expectedTables = Object.keys(tableDefinitions).toSorted() as ReadonlyArray<
   keyof typeof tableDefinitions
 >;
-const expectedTableSql = Object.fromEntries(
-  expectedTables.map((table) => [table, normalizeSql(tableDefinitions[table])]),
-) as Record<keyof typeof tableDefinitions, string>;
-const expectedSchemaObjects = [
-  {
-    type: "index",
-    name: "sqlite_autoindex_auldric_marketing_auth_schema_1",
-    tableName: "auldric_marketing_auth_schema",
-    sql: null,
-  },
-  {
-    type: "index",
-    name: "sqlite_autoindex_auldric_marketing_auth_session_actor_1",
-    tableName: "auldric_marketing_auth_session_actor",
-    sql: null,
-  },
-  ...expectedTables.map((table) => ({
-    type: "table",
-    name: table,
-    tableName: table,
-    sql: expectedTableSql[table],
-  })),
-].toSorted((left, right) =>
-  left.type === right.type
-    ? left.name.localeCompare(right.name)
-    : left.type.localeCompare(right.type),
-);
-const SCHEMA_FINGERPRINT = `sha256:${NodeCrypto.createHash("sha256")
-  .update(expectedTables.map((table) => expectedTableSql[table]).join("\n"))
-  .digest("hex")}`;
+type AuthTableDefinitions = Record<(typeof expectedTables)[number], string>;
+
+const normalizedTableSql = (definitions: AuthTableDefinitions) =>
+  Object.fromEntries(
+    expectedTables.map((table) => [table, normalizeSql(definitions[table])]),
+  ) as Record<(typeof expectedTables)[number], string>;
+
+const expectedSchemaObjectsFor = (definitions: AuthTableDefinitions) => {
+  const tableSql = normalizedTableSql(definitions);
+  return [
+    {
+      type: "index",
+      name: "sqlite_autoindex_auldric_marketing_auth_schema_1",
+      tableName: "auldric_marketing_auth_schema",
+      sql: null,
+    },
+    {
+      type: "index",
+      name: "sqlite_autoindex_auldric_marketing_auth_session_actor_1",
+      tableName: "auldric_marketing_auth_session_actor",
+      sql: null,
+    },
+    ...expectedTables.map((table) => ({
+      type: "table",
+      name: table,
+      tableName: table,
+      sql: tableSql[table],
+    })),
+  ].toSorted((left, right) =>
+    left.type === right.type
+      ? left.name.localeCompare(right.name)
+      : left.type.localeCompare(right.type),
+  );
+};
+
+const schemaFingerprintFor = (definitions: AuthTableDefinitions) => {
+  const tableSql = normalizedTableSql(definitions);
+  return `sha256:${NodeCrypto.createHash("sha256")
+    .update(expectedTables.map((table) => tableSql[table]).join("\n"))
+    .digest("hex")}`;
+};
+
+const expectedSchemaObjects = expectedSchemaObjectsFor(tableDefinitions);
+const legacyExpectedSchemaObjects = expectedSchemaObjectsFor(legacyTableDefinitions);
+const SCHEMA_FINGERPRINT = schemaFingerprintFor(tableDefinitions);
+const LEGACY_SCHEMA_FINGERPRINT = schemaFingerprintFor(legacyTableDefinitions);
 
 const expectedColumns = {
   auldric_marketing_auth_schema: [
@@ -114,13 +172,24 @@ const expectedColumns = {
   auldric_marketing_auth_cloud_link: [
     ["singleton", "INTEGER", 1, 1],
     ["generation", "TEXT", 1, 0],
+    ["relay_url", "TEXT", 1, 0],
     ["issuer", "TEXT", 1, 0],
-    ["subject", "TEXT", 1, 0],
-    ["signed_carrier", "TEXT", 1, 0],
+    ["native_fingerprint", "TEXT", 1, 0],
   ],
   auldric_marketing_auth_session_actor: [
     ["session_id", "TEXT", 1, 1],
     ["generation", "TEXT", 1, 0],
+    ["signed_carrier", "TEXT", 1, 0],
+  ],
+} as const;
+
+const legacyExpectedColumns = {
+  ...expectedColumns,
+  auldric_marketing_auth_cloud_link: [
+    ["singleton", "INTEGER", 1, 1],
+    ["generation", "TEXT", 1, 0],
+    ["issuer", "TEXT", 1, 0],
+    ["subject", "TEXT", 1, 0],
     ["signed_carrier", "TEXT", 1, 0],
   ],
 } as const;
@@ -144,9 +213,9 @@ const SchemaLedgerRow = Schema.Struct({
 });
 const StoredCloudLink = Schema.Struct({
   generation: Schema.String,
+  relayUrl: Schema.String,
   issuer: Schema.String,
-  subject: Schema.String,
-  signedCarrier: Schema.String,
+  nativeFingerprint: Schema.String,
 });
 const StoredSessionActor = Schema.Struct({
   generation: Schema.String,
@@ -184,9 +253,7 @@ export class AuldricConnectActorProvenance extends Context.Service<
   {
     readonly stateRoot: string;
     readonly databasePath: string;
-    readonly establishLink: (
-      identity: ConnectCloudUserIdentity,
-    ) => Effect.Effect<void, ActorProvenanceError>;
+    readonly establishLink: Effect.Effect<void, ActorProvenanceError>;
     readonly invalidateLink: Effect.Effect<void, ActorProvenanceError>;
     readonly issueCarrier: (
       identity: ConnectCloudUserIdentity,
@@ -214,6 +281,12 @@ export class AuldricConnectActorProvenance extends Context.Service<
   }
 >()("t3/auth/AuldricConnectActorProvenance") {}
 
+const isActorProvenanceInvalidError = Schema.is(ActorProvenanceInvalidError);
+const isActorProvenanceUnavailableError = Schema.is(ActorProvenanceUnavailableError);
+const isAuldricMarketingStateRootInvalidError = Schema.is(
+  AuldricMarketingStateRoot.AuldricMarketingStateRootInvalidError,
+);
+
 const toActor = (carrier: ConnectCloudActorCarrier): EnvironmentVerifiedActor => ({
   source: "t3-connect",
   assurance: "relay-signed-dpop",
@@ -231,9 +304,9 @@ const normalizeIdentity = (identity: ConnectCloudUserIdentity): ConnectCloudUser
 };
 
 const mapStoreCause = (cause: unknown): ActorProvenanceError =>
-  Schema.is(ActorProvenanceInvalidError)(cause) || Schema.is(ActorProvenanceUnavailableError)(cause)
+  isActorProvenanceInvalidError(cause) || isActorProvenanceUnavailableError(cause)
     ? cause
-    : Schema.is(AuldricMarketingStateRoot.AuldricMarketingStateRootInvalidError)(cause)
+    : isAuldricMarketingStateRootInvalidError(cause)
       ? new ActorProvenanceInvalidError({})
       : Schema.isSchemaError(cause)
         ? new ActorProvenanceInvalidError({})
@@ -255,7 +328,15 @@ function withTransaction<A>(database: NodeSqlite.DatabaseSync, operation: () => 
   }
 }
 
-function validateSchema(database: NodeSqlite.DatabaseSync): void {
+function validateSchemaLayout(
+  database: NodeSqlite.DatabaseSync,
+  input: {
+    readonly version: number;
+    readonly fingerprint: string;
+    readonly schemaObjects: ReturnType<typeof expectedSchemaObjectsFor>;
+    readonly columns: typeof expectedColumns | typeof legacyExpectedColumns;
+  },
+): void {
   const schemaObjects = decodeSchemaObjects(
     database
       .prepare(`
@@ -274,9 +355,9 @@ function validateSchema(database: NodeSqlite.DatabaseSync): void {
       .all(),
   );
   if (
-    schemaObjects.length !== expectedSchemaObjects.length ||
+    schemaObjects.length !== input.schemaObjects.length ||
     schemaObjects.some((object, index) => {
-      const expected = expectedSchemaObjects[index];
+      const expected = input.schemaObjects[index];
       return (
         expected === undefined ||
         object.type !== expected.type ||
@@ -291,7 +372,7 @@ function validateSchema(database: NodeSqlite.DatabaseSync): void {
 
   for (const table of expectedTables) {
     const columns = decodeSchemaColumns(database.prepare(`PRAGMA table_info(${table})`).all());
-    const expected = expectedColumns[table];
+    const expected = input.columns[table];
     if (
       columns.length !== expected.length ||
       columns.some((column, index) => {
@@ -323,11 +404,61 @@ function validateSchema(database: NodeSqlite.DatabaseSync): void {
   if (
     ledger.length !== 1 ||
     ledger[0]?.namespace !== SCHEMA_NAMESPACE ||
-    ledger[0]?.version !== SCHEMA_VERSION ||
-    ledger[0]?.schemaFingerprint !== SCHEMA_FINGERPRINT
+    ledger[0]?.version !== input.version ||
+    ledger[0]?.schemaFingerprint !== input.fingerprint
   ) {
     throw new ActorProvenanceInvalidError({});
   }
+}
+
+function validateSchema(database: NodeSqlite.DatabaseSync): void {
+  validateSchemaLayout(database, {
+    version: SCHEMA_VERSION,
+    fingerprint: SCHEMA_FINGERPRINT,
+    schemaObjects: expectedSchemaObjects,
+    columns: expectedColumns,
+  });
+}
+
+function validateLegacySchema(database: NodeSqlite.DatabaseSync): void {
+  validateSchemaLayout(database, {
+    version: 1,
+    fingerprint: LEGACY_SCHEMA_FINGERPRINT,
+    schemaObjects: legacyExpectedSchemaObjects,
+    columns: legacyExpectedColumns,
+  });
+}
+
+function isExactLegacySchema(database: NodeSqlite.DatabaseSync): boolean {
+  try {
+    validateLegacySchema(database);
+    return true;
+  } catch (cause) {
+    if (isActorProvenanceInvalidError(cause) || Schema.isSchemaError(cause)) return false;
+    throw cause;
+  }
+}
+
+function createCurrentSchema(database: NodeSqlite.DatabaseSync): void {
+  for (const table of expectedTables) database.exec(tableDefinitions[table]);
+  database
+    .prepare(`
+      INSERT INTO auldric_marketing_auth_schema (
+        namespace,
+        version,
+        schema_fingerprint
+      ) VALUES (?, ?, ?)
+    `)
+    .run(SCHEMA_NAMESPACE, SCHEMA_VERSION, SCHEMA_FINGERPRINT);
+}
+
+function migrateLegacySchema(database: NodeSqlite.DatabaseSync): void {
+  withTransaction(database, () => {
+    database.exec("DROP TABLE auldric_marketing_auth_session_actor");
+    database.exec("DROP TABLE auldric_marketing_auth_cloud_link");
+    database.exec("DROP TABLE auldric_marketing_auth_schema");
+    createCurrentSchema(database);
+  });
 }
 
 function initializeSchema(database: NodeSqlite.DatabaseSync): void {
@@ -342,26 +473,18 @@ function initializeSchema(database: NodeSqlite.DatabaseSync): void {
     `)
     .all();
   if (existingObjects.length > 0) {
-    validateSchema(database);
+    try {
+      validateSchema(database);
+    } catch (cause) {
+      if (!isExactLegacySchema(database)) throw cause;
+      migrateLegacySchema(database);
+      validateSchema(database);
+    }
     database.exec("PRAGMA journal_mode = WAL;");
     return;
   }
   database.exec("PRAGMA journal_mode = WAL;");
-  withTransaction(database, () => {
-    for (const table of expectedTables) {
-      database.exec(tableDefinitions[table].replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS"));
-    }
-    database
-      .prepare(`
-        INSERT INTO auldric_marketing_auth_schema (
-          namespace,
-          version,
-          schema_fingerprint
-        ) VALUES (?, ?, ?)
-        ON CONFLICT (namespace) DO NOTHING
-      `)
-      .run(SCHEMA_NAMESPACE, SCHEMA_VERSION, SCHEMA_FINGERPRINT);
-  });
+  withTransaction(database, () => createCurrentSchema(database));
   validateSchema(database);
 }
 
@@ -374,7 +497,7 @@ function disabledService(input: {
   return AuldricConnectActorProvenance.of({
     stateRoot: input.stateRoot,
     databasePath: input.databasePath,
-    establishLink: unavailable,
+    establishLink: unavailable(),
     invalidateLink: unavailable(),
     issueCarrier: unavailable,
     withActiveCarrier: () => unavailable(),
@@ -460,9 +583,9 @@ function loadActiveLink(
       .prepare(`
         SELECT
           generation,
+          relay_url AS relayUrl,
           issuer,
-          subject,
-          signed_carrier AS signedCarrier
+          native_fingerprint AS nativeFingerprint
         FROM auldric_marketing_auth_cloud_link
         WHERE singleton = 1
       `)
@@ -472,21 +595,39 @@ function loadActiveLink(
   return Option.fromNullishOr(rows[0]);
 }
 
+interface CurrentNativeLink {
+  readonly generation: string;
+  readonly fingerprint: string;
+  readonly material: NormalizedAuldricConnectNativeLinkMaterial;
+}
+
+function assertActiveNativeLink(
+  database: NodeSqlite.DatabaseSync,
+  nativeLink: CurrentNativeLink,
+): typeof StoredCloudLink.Type {
+  const active = loadActiveLink(database);
+  if (
+    Option.isNone(active) ||
+    active.value.generation !== nativeLink.generation ||
+    active.value.nativeFingerprint !== nativeLink.fingerprint ||
+    active.value.relayUrl !== nativeLink.material.relayUrl ||
+    active.value.issuer !== nativeLink.material.relayIssuer
+  ) {
+    throw new ActorProvenanceInvalidError({});
+  }
+  return active.value;
+}
+
 function decodeCurrentCarrier(
   database: NodeSqlite.DatabaseSync,
   signedCarrier: string,
   secret: Uint8Array,
+  nativeLink: CurrentNativeLink,
 ): ConnectCloudActorCarrier {
   const carrier = verifyConnectCloudUserSessionSubject(signedCarrier, secret);
   if (carrier === null) throw new ActorProvenanceInvalidError({});
-  const active = loadActiveLink(database);
-  if (
-    Option.isNone(active) ||
-    active.value.signedCarrier !== signedCarrier ||
-    active.value.generation !== carrier.linkGeneration ||
-    active.value.issuer !== carrier.issuer ||
-    active.value.subject !== carrier.subject
-  ) {
+  const active = assertActiveNativeLink(database, nativeLink);
+  if (active.generation !== carrier.linkGeneration || active.issuer !== carrier.issuer) {
     throw new ActorProvenanceInvalidError({});
   }
   return carrier;
@@ -494,7 +635,6 @@ function decodeCurrentCarrier(
 
 export const make = Effect.gen(function* () {
   const nativeSql = yield* SqlClient.SqlClient;
-  const crypto = yield* Crypto.Crypto;
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const config = yield* ServerConfig.ServerConfig;
   const marketingStateRoot = yield* AuldricMarketingStateRoot.AuldricMarketingStateRoot;
@@ -568,37 +708,80 @@ export const make = Effect.gen(function* () {
       .getOrCreateRandom(CONNECT_ACTOR_SUBJECT_SIGNING_SECRET_NAME, 32)
       .pipe(Effect.mapError((cause) => new ActorProvenanceUnavailableError({ cause })));
 
-  const establishLink: AuldricConnectActorProvenance["Service"]["establishLink"] = (identity) =>
+  const readCurrentNativeLink = Effect.fn("AuldricConnectActorProvenance.readNativeLink")(
+    function* (): Effect.fn.Return<CurrentNativeLink, ActorProvenanceError> {
+      const [relayUrl, relayIssuer, cloudUserId, environmentCredential, cloudMintPublicKey, epoch] =
+        yield* Effect.all(
+          [
+            secrets.get(RELAY_URL_SECRET),
+            secrets.get(RELAY_ISSUER_SECRET),
+            secrets.get(CLOUD_LINKED_USER_ID),
+            secrets.get(RELAY_ENVIRONMENT_CREDENTIAL_SECRET),
+            secrets.get(CLOUD_MINT_PUBLIC_KEY),
+            secrets.get(AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET),
+          ],
+          { concurrency: 6 },
+        ).pipe(Effect.mapError(mapStoreCause));
+      if (
+        Option.isNone(relayUrl) ||
+        Option.isNone(relayIssuer) ||
+        Option.isNone(cloudUserId) ||
+        Option.isNone(environmentCredential) ||
+        Option.isNone(cloudMintPublicKey) ||
+        Option.isNone(epoch)
+      ) {
+        return yield* new ActorProvenanceInvalidError({});
+      }
+      const decodedEpoch = decodeAuldricConnectLinkEpoch(epoch.value);
+      const material = normalizeAuldricConnectNativeLinkMaterial({
+        relayUrl: new TextDecoder().decode(relayUrl.value),
+        relayIssuer: new TextDecoder().decode(relayIssuer.value),
+        cloudUserId: new TextDecoder().decode(cloudUserId.value),
+        environmentCredential: new TextDecoder().decode(environmentCredential.value),
+        cloudMintPublicKey: new TextDecoder().decode(cloudMintPublicKey.value),
+      });
+      if (
+        decodedEpoch === null ||
+        material === null ||
+        !matchesAuldricConnectLinkEpoch(decodedEpoch, material)
+      ) {
+        return yield* new ActorProvenanceInvalidError({});
+      }
+      return {
+        generation: decodedEpoch.generation,
+        fingerprint: decodedEpoch.fingerprint,
+        material,
+      };
+    },
+  );
+
+  const establishLink: AuldricConnectActorProvenance["Service"]["establishLink"] =
     lifecycle.withPermits(1)(
       Effect.gen(function* () {
-        const normalized = normalizeIdentity(identity);
-        if (normalized === null) return yield* new ActorProvenanceInvalidError({});
-        const secret = yield* signingSecret();
-        const generation = yield* crypto.randomUUIDv4.pipe(
-          Effect.mapError((cause) => new ActorProvenanceUnavailableError({ cause })),
-        );
+        const nativeLink = yield* readCurrentNativeLink();
         yield* Effect.try({
           try: () =>
             withSidecar(databasePath, (database) => {
               validateSchema(database);
-              const signedCarrier = signConnectCloudUserSessionSubject(
-                { ...normalized, linkGeneration: generation },
-                secret,
-              );
               withTransaction(database, () => {
                 database.prepare("DELETE FROM auldric_marketing_auth_session_actor").run();
                 database
                   .prepare(`
                     INSERT INTO auldric_marketing_auth_cloud_link (
-                      singleton, generation, issuer, subject, signed_carrier
+                      singleton, generation, relay_url, issuer, native_fingerprint
                     ) VALUES (1, ?, ?, ?, ?)
                     ON CONFLICT (singleton) DO UPDATE SET
                       generation = excluded.generation,
+                      relay_url = excluded.relay_url,
                       issuer = excluded.issuer,
-                      subject = excluded.subject,
-                      signed_carrier = excluded.signed_carrier
+                      native_fingerprint = excluded.native_fingerprint
                   `)
-                  .run(generation, normalized.issuer, normalized.subject, signedCarrier);
+                  .run(
+                    nativeLink.generation,
+                    nativeLink.material.relayUrl,
+                    nativeLink.material.relayIssuer,
+                    nativeLink.fingerprint,
+                  );
               });
             }),
           catch: mapStoreCause,
@@ -629,21 +812,22 @@ export const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const normalized = normalizeIdentity(identity);
         if (normalized === null) return yield* new ActorProvenanceInvalidError({});
+        const nativeLink = yield* readCurrentNativeLink();
+        if (nativeLink.material.relayIssuer !== normalized.issuer) {
+          return yield* new ActorProvenanceInvalidError({});
+        }
         const secret = yield* signingSecret();
         const signedCarrier = yield* Effect.try({
           try: () =>
             withSidecar(databasePath, (database) => {
               validateSchema(database);
-              const active = loadActiveLink(database);
-              if (
-                Option.isNone(active) ||
-                active.value.issuer !== normalized.issuer ||
-                active.value.subject !== normalized.subject
-              ) {
-                throw new ActorProvenanceInvalidError({});
-              }
-              decodeCurrentCarrier(database, active.value.signedCarrier, secret);
-              return active.value.signedCarrier;
+              const active = assertActiveNativeLink(database, nativeLink);
+              const carrier = signConnectCloudUserSessionSubject(
+                { ...normalized, linkGeneration: active.generation },
+                secret,
+              );
+              decodeCurrentCarrier(database, carrier, secret, nativeLink);
+              return carrier;
             }),
           catch: mapStoreCause,
         });
@@ -657,30 +841,40 @@ export const make = Effect.gen(function* () {
   const bindSession: AuldricConnectActorProvenance["Service"]["bindSession"] = (input) =>
     lifecycle.withPermits(1)(
       Effect.gen(function* () {
+        const nativeLink = yield* readCurrentNativeLink();
         const secret = yield* signingSecret();
         const carrier = yield* Effect.try({
           try: () =>
             withSidecar(databasePath, (database) => {
               validateSchema(database);
-              return decodeCurrentCarrier(database, input.signedCarrier, secret);
+              return decodeCurrentCarrier(database, input.signedCarrier, secret, nativeLink);
             }),
           catch: mapStoreCause,
         });
         const value = yield* input.createNativeSession;
-        yield* Effect.try({
-          try: () =>
-            withSidecar(databasePath, (database) => {
-              validateSchema(database);
-              decodeCurrentCarrier(database, input.signedCarrier, secret);
-              database
-                .prepare(`
-                  INSERT INTO auldric_marketing_auth_session_actor (
-                    session_id, generation, signed_carrier
-                  ) VALUES (?, ?, ?)
-                `)
-                .run(input.sessionId, carrier.linkGeneration, input.signedCarrier);
-            }),
-          catch: mapStoreCause,
+        yield* Effect.gen(function* () {
+          const currentNativeLink = yield* readCurrentNativeLink();
+          if (
+            currentNativeLink.generation !== nativeLink.generation ||
+            currentNativeLink.fingerprint !== nativeLink.fingerprint
+          ) {
+            return yield* new ActorProvenanceInvalidError({});
+          }
+          yield* Effect.try({
+            try: () =>
+              withSidecar(databasePath, (database) => {
+                validateSchema(database);
+                decodeCurrentCarrier(database, input.signedCarrier, secret, currentNativeLink);
+                database
+                  .prepare(`
+                    INSERT INTO auldric_marketing_auth_session_actor (
+                      session_id, generation, signed_carrier
+                    ) VALUES (?, ?, ?)
+                  `)
+                  .run(input.sessionId, carrier.linkGeneration, input.signedCarrier);
+              }),
+            catch: mapStoreCause,
+          });
         }).pipe(
           Effect.catch((cause) =>
             input.rollbackNativeSession.pipe(Effect.andThen(Effect.fail(cause))),
@@ -693,6 +887,7 @@ export const make = Effect.gen(function* () {
   const resolve: AuldricConnectActorProvenance["Service"]["resolve"] = (sessionId) =>
     lifecycle.withPermits(1)(
       Effect.gen(function* () {
+        const nativeLink = yield* readCurrentNativeLink();
         const secret = yield* signingSecret();
         return yield* Effect.try({
           try: () =>
@@ -709,7 +904,7 @@ export const make = Effect.gen(function* () {
               );
               if (rows.length !== 1) return Option.none<EnvironmentVerifiedActor>();
               const row = rows[0]!;
-              const carrier = decodeCurrentCarrier(database, row.signedCarrier, secret);
+              const carrier = decodeCurrentCarrier(database, row.signedCarrier, secret, nativeLink);
               if (row.generation !== carrier.linkGeneration) {
                 throw new ActorProvenanceInvalidError({});
               }

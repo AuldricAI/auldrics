@@ -23,26 +23,40 @@ role records; the issue #6 adapter authorizes every Marketing operation after th
 
 ## Trust path
 
-1. Native T3 Connect verifies the relay-signed mint proof, including issuer, audience,
-   environment, linked cloud user, lifetime, replay guards, exact scope, and DPoP key binding.
-2. The environment signs a versioned T3 Connect provenance envelope containing the normalized
+1. The environment accepts relay configuration only for its server-configured HTTPS relay origin.
+   It fetches typed `/.well-known/t3-connect-relay` metadata directly from that exact origin with
+   redirects disabled, canonicalizes the Ed25519 key and issuer, and requires the values forwarded
+   by web, mobile, or CLI linking to match. A caller-supplied user or key is never an actor or a
+   root of trust. If the configured relay does not serve matching metadata, Marketing actor
+   establishment remains closed.
+2. Native T3 Connect verifies the independently anchored relay-signed mint proof, including
+   issuer, audience, environment, lifetime, exact scope, replay guards, and DPoP key binding. The
+   trusted proof's `sub` is the actor subject. The installed cloud-user value remains native link
+   bookkeeping and cannot create or carry Marketing authority by itself.
+3. The environment signs a versioned T3 Connect provenance envelope containing the normalized
    issuer and verified subject with an environment-only secret. Marketing must never authorize by
    parsing that envelope.
-3. The one-time pairing grant remains bound to the verified DPoP key.
-4. Native T3 session issuance creates the native session first, then binds its opaque
+4. The one-time pairing grant remains bound to the verified DPoP key.
+5. Native T3 session issuance creates the native session first, then binds its opaque
    `AuthSessionId` to the signed carrier in Auldric's dedicated `auth-provenance.sqlite` sidecar.
    It returns the token only after both writes succeed and best-effort revokes an orphaned native
    session if the sidecar bind fails. T3's `state.sqlite` schema and native session row stay
    byte-for-byte unchanged.
-5. Native T3 HTTP and WebSocket authentication reload actor provenance from the sidecar. A
+6. Native T3 HTTP and WebSocket authentication reload actor provenance from the sidecar. A
    server-only revalidation method checks the native session is active, unexpired, unrevoked, and
-   DPoP-authenticated, then checks the exact sidecar schema, carrier MAC, active link generation,
-   and session binding. WebSocket-ticket issuance accepts only the authenticated session id; it
-   cannot accept or forward a caller-supplied actor. Every Marketing operation on an established
-   socket must call the same revalidation method rather than trust the upgrade-time principal.
-6. A Marketing server adapter may turn the request principal into its private authorization
+   DPoP-authenticated, rereads all current native Connect link secrets and their local epoch, then
+   checks the exact sidecar schema, carrier MAC, link fingerprint and generation, and session
+   binding. WebSocket-ticket issuance accepts only the authenticated session id; it cannot accept
+   or forward a caller-supplied actor. Every Marketing operation on an established socket must call
+   the same revalidation method rather than trust the upgrade-time principal.
+7. A Marketing server adapter may turn the request principal into its private authorization
    capability. Domain APIs receive that capability, not client-supplied actor, organization,
    membership, or role claims.
+
+Signed mint and health `jti` and nonce values are never used as secret-store path components. The
+server domain-separates and SHA-256 hashes each value into a fixed ASCII filename before the atomic
+replay guard write. Traversal strings, absolute paths, separators, Unicode aliases, NUL-like input,
+and oversized identifiers therefore remain contained inside the native secret directory.
 
 The access-token and WebSocket payloads are readable by their holder, as normal signed tokens are.
 They contain only the legacy Connect subject and server session id, not relay issuer or subject.
@@ -66,19 +80,27 @@ mode; an explicitly configured pre-existing operator directory is not chmod'd un
 contains the exact Auldric marker. Sidecar database, WAL, and shared-memory files use restrictive
 modes where the platform supports them.
 
-Native T3 migrations must complete before the sidecar may initialize. The only automatic schema
-transition is an empty auth namespace to exact version 1. Existing partial, forward, extra,
-triggered, or otherwise corrupt auth schema is validated without mutation and rejected. Exact
-normalized `sqlite_schema` SQL, `STRICT` tables, checks, columns, primary-key indexes, ledger row,
-version, and fingerprint are all required. Other future Auldric overlays may coexist because auth
-validation is limited to the `auldric_marketing_auth_` namespace.
+Native T3 migrations must complete before the sidecar may initialize. An empty auth namespace is
+created directly at exact version 2. The only upgrade is an exact version-1 schema to version 2;
+that migration removes the former carrier-bearing link and every prior session binding instead of
+preserving authority derived from caller-forwarded configuration. Existing partial, forward,
+extra, triggered, or otherwise corrupt auth schema is validated without mutation and rejected.
+Exact normalized `sqlite_schema` SQL, `STRICT` tables, checks, columns, primary-key indexes, ledger
+row, version, and fingerprint are all required. Other future Auldric overlays may coexist because
+auth validation is limited to the `auldric_marketing_auth_` namespace.
 
-The active cloud link contains one random generation and its MAC-protected carrier. Mint reads the
-existing generation; it never recreates a missing link. Link, mint, session bind, unlink, and relink
-share one process-local coordinator for every factory resolving the same canonical state root.
-Every relink rotates the generation and deletes old actor bindings; unlink deletes the active link
-and all bindings. A grant minted immediately before unlink can no longer bind afterward, and an old
-HTTP session or WebSocket ticket becomes actorless on the next Marketing revalidation.
+The version-2 active cloud link is actorless. It stores one random generation plus canonical relay
+URL, issuer, and a fingerprint of the complete current native Connect link material. The native
+secret store separately holds the same generation and fingerprint. Mint reads that existing epoch;
+it never recreates a missing link, and only a verified mint proof supplies an actor subject. Link,
+mint, session bind, unlink, and relink share one process-local coordinator for every factory
+resolving the same canonical state root. Every resolve rereads native link liveness and requires an
+exact native/sidecar epoch match. Every relink rotates the generation and deletes old actor
+bindings; unlink deletes the active link and all bindings. Restoring older T3 link secrets cannot
+resurrect a prior actor after a same-issuer, same-user relink because its old generation or
+fingerprint does not match the current sidecar. A grant minted immediately before unlink can no
+longer bind afterward, and an old HTTP session or WebSocket ticket becomes actorless on the next
+Marketing revalidation.
 
 ## Marketing roles and operation checks
 
@@ -130,8 +152,10 @@ broader rationale, before/after state, and cross-system audit model.
 | Copied namespaced subject without the environment signature                        | Absent                                        |
 | Signed subject exchanged without its bound DPoP proof                              | Exchange rejected or actor absent             |
 | Wrong relay subject, environment, issuer, audience, scope, lifetime, nonce, or key | Mint rejected                                 |
+| Missing, redirected, malformed, or mismatched relay trust metadata                 | Link rejected; no Marketing actor             |
 | Revoked or expired parent session                                                  | Request and WebSocket authentication rejected |
 | Missing, partial, forward, tampered, or unavailable auth sidecar                   | Actor absent; Marketing fails closed          |
+| Missing/corrupt native link epoch or older native-link rollback                    | Actor absent; old state cannot resurrect it   |
 | Unlinked or relinked cloud identity / stale generation                             | Actor absent; old grant cannot bind           |
 | Hosted static Marketing route without a connected environment                      | No data access; actor absent                  |
 
@@ -160,7 +184,9 @@ UI state to expire.
 ## Surface and ownership impact
 
 - Web, desktop, mobile, local, relay, and tunnel clients continue to use native T3 authentication
-  and connection behavior.
+  and connection behavior. Web/mobile relay configuration and CLI reconciliation use the same
+  typed request as before, but production Marketing authority additionally requires the configured
+  relay deployment to serve matching trust metadata.
 - HTTP and WebSocket authentication carry the same verified actor provenance.
 - Native Dev scopes, provider adapters, sessions, commands, events, transport, and data are
   unchanged.
@@ -172,9 +198,11 @@ UI state to expire.
 - Marketing credentials, memberships, and roles must never grant Dev, Connect, relay, device,
   provider, tool, terminal, Git, preview, or orchestration permission.
 
-**Decision:** use the native T3 Connect proof and session path to create a request-scoped verified
-actor capability, bind it in an isolated exact-schema Auldric sidecar, and revalidate it per
-Marketing operation; subject strings are private provenance carriers and diagnostics only.
+**Decision:** independently anchor the relay verifier from typed metadata at the exact configured
+HTTPS origin, use the native T3 Connect proof and session path to create a request-scoped verified
+actor capability, bind it in an isolated exact-schema Auldric sidecar, and revalidate native link
+liveness plus the sidecar per Marketing operation; subject strings are private provenance carriers
+and diagnostics only.
 
 **Next action:** expose this server-owned authority only through the bounded Marketing RPC and
 invitation consumers that own their wire contracts, then prove the complete new-user path in the

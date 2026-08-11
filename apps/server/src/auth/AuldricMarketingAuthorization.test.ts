@@ -1,4 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeCrypto from "node:crypto";
 import type { MarketingCanonicalRegistry } from "@auldric/marketing-domain/canonical-store";
 import {
   MarketingIdempotencyKey,
@@ -17,8 +18,21 @@ import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
+import {
+  AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET,
+  CLOUD_LINKED_USER_ID,
+  CLOUD_MINT_PUBLIC_KEY,
+  RELAY_ENVIRONMENT_CREDENTIAL_SECRET,
+  RELAY_ISSUER_SECRET,
+  RELAY_URL_SECRET,
+} from "../cloud/config.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as AuldricConnectActorProvenance from "./AuldricConnectActorProvenance.ts";
+import {
+  encodeAuldricConnectLinkEpoch,
+  makeAuldricConnectLinkEpoch,
+  normalizeAuldricConnectNativeLinkMaterial,
+} from "./AuldricConnectLinkState.ts";
 import {
   AuldricMarketingAuthorization,
   layer as AuldricMarketingAuthorizationLayer,
@@ -60,6 +74,47 @@ const identity = {
   subject: "user_123",
 };
 
+const testCloudMintKeyPair = NodeCrypto.generateKeyPairSync("ed25519", {
+  privateKeyEncoding: { format: "pem", type: "pkcs8" },
+  publicKeyEncoding: { format: "pem", type: "spki" },
+});
+
+const establishNativeLink = Effect.fn("test.establishNativeLink")(function* (
+  provenance: AuldricConnectActorProvenance.AuldricConnectActorProvenance["Service"],
+  actor: { readonly issuer: string; readonly subject: string },
+) {
+  const secrets = yield* ServerSecretStore.ServerSecretStore;
+  const material = normalizeAuldricConnectNativeLinkMaterial({
+    relayUrl: actor.issuer,
+    relayIssuer: actor.issuer,
+    cloudUserId: actor.subject,
+    environmentCredential: `credential-${actor.subject}`,
+    cloudMintPublicKey: testCloudMintKeyPair.publicKey,
+  });
+  if (material === null) return yield* Effect.die("invalid test native Connect link");
+  const epoch = makeAuldricConnectLinkEpoch(NodeCrypto.randomUUID(), material);
+  if (epoch === null) return yield* Effect.die("invalid test native Connect epoch");
+  const encoder = new TextEncoder();
+  yield* Effect.all(
+    [
+      secrets.set(RELAY_URL_SECRET, encoder.encode(material.relayUrl)),
+      secrets.set(RELAY_ISSUER_SECRET, encoder.encode(material.relayIssuer)),
+      secrets.set(CLOUD_LINKED_USER_ID, encoder.encode(material.cloudUserId)),
+      secrets.set(
+        RELAY_ENVIRONMENT_CREDENTIAL_SECRET,
+        encoder.encode(material.environmentCredential),
+      ),
+      secrets.set(CLOUD_MINT_PUBLIC_KEY, encoder.encode(material.cloudMintPublicKey)),
+      secrets.set(
+        AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET,
+        encodeAuldricConnectLinkEpoch(epoch),
+      ),
+    ],
+    { concurrency: 6 },
+  );
+  yield* provenance.establishLink;
+});
+
 const permissiveRegistry: MarketingCanonicalRegistry = {
   validatePayload: (_context, payload) => Effect.succeed(payload as Schema.Json),
   projectFacts: () => Effect.succeed([]),
@@ -75,7 +130,7 @@ it.layer(NodeServices.layer)("AuldricMarketingAuthorization", (it) => {
       const provenance = yield* AuldricConnectActorProvenance.AuldricConnectActorProvenance;
       const workspaceSelection = selection(1);
 
-      yield* provenance.establishLink(identity);
+      yield* establishNativeLink(provenance, identity);
       const carrier = yield* provenance.issueCarrier(identity);
       const issued = yield* sessions.issue({
         method: "dpop-access-token",
@@ -158,7 +213,7 @@ it.layer(NodeServices.layer)("AuldricMarketingAuthorization", (it) => {
       const provenance = yield* AuldricConnectActorProvenance.AuldricConnectActorProvenance;
       const workspaceSelection = selection(2);
 
-      yield* provenance.establishLink(identity);
+      yield* establishNativeLink(provenance, identity);
       const expiringCarrier = yield* provenance.issueCarrier(identity);
       const expiringSession = yield* sessions.issue({
         method: "dpop-access-token",
@@ -190,7 +245,7 @@ it.layer(NodeServices.layer)("AuldricMarketingAuthorization", (it) => {
           .pipe(Effect.flip))._tag,
       ).toBe("MarketingActorResolutionError");
 
-      yield* provenance.establishLink(identity);
+      yield* establishNativeLink(provenance, identity);
       const activeCarrier = yield* provenance.issueCarrier(identity);
       const activeSession = yield* sessions.issue({
         method: "dpop-access-token",
@@ -203,7 +258,7 @@ it.layer(NodeServices.layer)("AuldricMarketingAuthorization", (it) => {
         selection: workspaceSelection,
       });
 
-      yield* provenance.establishLink(identity);
+      yield* establishNativeLink(provenance, identity);
       expect(
         (yield* canonicalStore
           .exportSnapshot({
@@ -247,7 +302,7 @@ it.layer(NodeServices.layer)("AuldricMarketingAuthorization", (it) => {
         const provenance = yield* AuldricConnectActorProvenance.AuldricConnectActorProvenance;
         const workspaceSelection = selection(4);
 
-        yield* provenance.establishLink(identity);
+        yield* establishNativeLink(provenance, identity);
         const ownerSession = yield* sessions.issue({
           method: "dpop-access-token",
           subject: yield* provenance.issueCarrier(identity),
@@ -314,7 +369,7 @@ it.layer(NodeServices.layer)("AuldricMarketingAuthorization", (it) => {
       const provenance = yield* AuldricConnectActorProvenance.AuldricConnectActorProvenance;
       const workspaceSelection = selection(3);
 
-      yield* provenance.establishLink(identity);
+      yield* establishNativeLink(provenance, identity);
       const ownerSession = yield* sessions.issue({
         method: "dpop-access-token",
         subject: yield* provenance.issueCarrier(identity),
@@ -329,7 +384,7 @@ it.layer(NodeServices.layer)("AuldricMarketingAuthorization", (it) => {
       });
 
       const replacementIdentity = { ...identity, subject: "user_456" };
-      yield* provenance.establishLink(replacementIdentity);
+      yield* establishNativeLink(provenance, replacementIdentity);
       const replacementSession = yield* sessions.issue({
         method: "dpop-access-token",
         subject: yield* provenance.issueCarrier(replacementIdentity),

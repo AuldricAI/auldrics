@@ -75,7 +75,7 @@
         "owner": "#5, #6, and #27",
         "reason": "Register the additive Auldric public-site and Marketing organization-workspace importers plus the server's direct Marketing-domain composition dependency without changing shared dependency versions.",
         "contentSha256": "21c41f51b5b81fcd10f45541928d6bc37f96a4895eb67d28c609bc4d1c0894e0",
-        "test": "pnpm --filter=@auldric/public... --filter=@auldric/marketing-domain... --filter=t3... install --frozen-lockfile --offline && pnpm --filter @auldric/public --filter @auldric/marketing-domain test && pnpm --dir apps/server test src/auth/AuldricMarketingAuthorization.test.ts"
+        "test": "pnpm --filter=@auldric/public... --filter=@auldric/marketing-domain... --filter=@t3tools/scripts... --filter=@t3tools/web... --filter=@t3tools/mobile... --filter=t3... --filter=t3code-relay... --filter=@t3tools/shared... --filter=@t3tools/contracts... install --frozen-lockfile --offline && pnpm --filter @auldric/public --filter @auldric/marketing-domain test && pnpm --dir apps/server test src/auth/AuldricMarketingAuthorization.test.ts"
       }
     ],
     "permanentGovernanceFiles": [

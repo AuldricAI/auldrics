@@ -8,6 +8,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { ServerConfig } from "../config.ts";
 import * as CliState from "./CliState.ts";
 import {
+  AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET,
   CLOUD_ENDPOINT_RUNTIME_CONFIG,
   CLOUD_LINKED_USER_ID,
   CLOUD_MINT_PUBLIC_KEY,
@@ -23,6 +24,7 @@ const persistedCloudLinkSecrets = [
   RELAY_ISSUER_SECRET,
   RELAY_ENVIRONMENT_CREDENTIAL_SECRET,
   CLOUD_MINT_PUBLIC_KEY,
+  AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET,
   CLOUD_ENDPOINT_RUNTIME_CONFIG,
   PUBLISH_AGENT_ACTIVITY_SECRET,
 ] as const;

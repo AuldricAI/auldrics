@@ -19,11 +19,24 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
+import {
+  AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET,
+  CLOUD_LINKED_USER_ID,
+  CLOUD_MINT_PUBLIC_KEY,
+  RELAY_ENVIRONMENT_CREDENTIAL_SECRET,
+  RELAY_ISSUER_SECRET,
+  RELAY_URL_SECRET,
+} from "../cloud/config.ts";
 import * as AuthPairingLinks from "../persistence/AuthPairingLinks.ts";
 import { PersistenceSqlError } from "../persistence/Errors.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
 import * as AuldricConnectActorProvenance from "./AuldricConnectActorProvenance.ts";
+import {
+  encodeAuldricConnectLinkEpoch,
+  makeAuldricConnectLinkEpoch,
+  normalizeAuldricConnectNativeLinkMaterial,
+} from "./AuldricConnectLinkState.ts";
 import * as AuldricMarketingStateRoot from "./AuldricMarketingStateRoot.ts";
 import * as PairingGrantStore from "./PairingGrantStore.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
@@ -99,6 +112,63 @@ const requestMetadata = {
   ipAddress: "192.168.1.23",
 };
 
+const testCloudMintKeyPair = NodeCrypto.generateKeyPairSync("ed25519", {
+  privateKeyEncoding: { format: "pem", type: "pkcs8" },
+  publicKeyEncoding: { format: "pem", type: "spki" },
+});
+
+const persistNativeLink = Effect.fn("test.persistNativeLink")(function* (input: {
+  readonly epoch: NonNullable<ReturnType<typeof makeAuldricConnectLinkEpoch>>;
+  readonly material: NonNullable<ReturnType<typeof normalizeAuldricConnectNativeLinkMaterial>>;
+}) {
+  const secrets = yield* ServerSecretStore.ServerSecretStore;
+  const encoder = new TextEncoder();
+  yield* Effect.all(
+    [
+      secrets.set(RELAY_URL_SECRET, encoder.encode(input.material.relayUrl)),
+      secrets.set(RELAY_ISSUER_SECRET, encoder.encode(input.material.relayIssuer)),
+      secrets.set(CLOUD_LINKED_USER_ID, encoder.encode(input.material.cloudUserId)),
+      secrets.set(
+        RELAY_ENVIRONMENT_CREDENTIAL_SECRET,
+        encoder.encode(input.material.environmentCredential),
+      ),
+      secrets.set(CLOUD_MINT_PUBLIC_KEY, encoder.encode(input.material.cloudMintPublicKey)),
+      secrets.set(
+        AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET,
+        encodeAuldricConnectLinkEpoch(input.epoch),
+      ),
+    ],
+    { concurrency: 6 },
+  );
+});
+
+const establishNativeLink = Effect.fn("test.establishNativeLink")(function* (
+  provenance: AuldricConnectActorProvenance.AuldricConnectActorProvenance["Service"],
+  identity: { readonly issuer: string; readonly subject: string },
+  options?: {
+    readonly generation?: string;
+    readonly relayUrl?: string;
+    readonly environmentCredential?: string;
+  },
+) {
+  const material = normalizeAuldricConnectNativeLinkMaterial({
+    relayUrl: options?.relayUrl ?? identity.issuer,
+    relayIssuer: identity.issuer,
+    cloudUserId: identity.subject,
+    environmentCredential: options?.environmentCredential ?? "test-environment-credential",
+    cloudMintPublicKey: testCloudMintKeyPair.publicKey,
+  });
+  if (material === null) return yield* Effect.die("invalid test native Connect link");
+  const epoch = makeAuldricConnectLinkEpoch(
+    options?.generation ?? NodeCrypto.randomUUID(),
+    material,
+  );
+  if (epoch === null) return yield* Effect.die("invalid test native Connect epoch");
+  yield* persistNativeLink({ epoch, material });
+  yield* provenance.establishLink;
+  return { epoch, material };
+});
+
 const readAuthSidecarSnapshot = (databasePath: string) => {
   const database = new NodeSqlite.DatabaseSync(databasePath);
   try {
@@ -141,6 +211,94 @@ const readAuthSidecarSnapshot = (databasePath: string) => {
     database.close();
   }
 };
+
+const legacyActorSidecarDefinitions = {
+  auldric_marketing_auth_schema: `
+    CREATE TABLE auldric_marketing_auth_schema (
+      namespace TEXT NOT NULL PRIMARY KEY,
+      version INTEGER NOT NULL,
+      schema_fingerprint TEXT NOT NULL,
+      CHECK (namespace = 'auldric-marketing-connect-actor'),
+      CHECK (version = 1)
+    ) STRICT
+  `,
+  auldric_marketing_auth_cloud_link: `
+    CREATE TABLE auldric_marketing_auth_cloud_link (
+      singleton INTEGER NOT NULL PRIMARY KEY,
+      generation TEXT NOT NULL,
+      issuer TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      signed_carrier TEXT NOT NULL,
+      CHECK (singleton = 1)
+    ) STRICT
+  `,
+  auldric_marketing_auth_session_actor: `
+    CREATE TABLE auldric_marketing_auth_session_actor (
+      session_id TEXT NOT NULL PRIMARY KEY,
+      generation TEXT NOT NULL,
+      signed_carrier TEXT NOT NULL
+    ) STRICT
+  `,
+} as const;
+
+function replaceWithExactLegacyActorSidecar(databasePath: string): void {
+  const normalizeSql = (value: string) =>
+    value
+      .replace(/\s+/gu, " ")
+      .replace(/\s*([(),=])\s*/gu, "$1")
+      .trim()
+      .toLowerCase();
+  const tableNames = Object.keys(legacyActorSidecarDefinitions).toSorted() as ReadonlyArray<
+    keyof typeof legacyActorSidecarDefinitions
+  >;
+  const fingerprint = `sha256:${NodeCrypto.createHash("sha256")
+    .update(
+      tableNames.map((table) => normalizeSql(legacyActorSidecarDefinitions[table])).join("\n"),
+    )
+    .digest("hex")}`;
+  const database = new NodeSqlite.DatabaseSync(databasePath);
+  try {
+    database.exec("PRAGMA journal_mode = DELETE; BEGIN IMMEDIATE");
+    for (const table of tableNames.toReversed()) database.exec(`DROP TABLE ${table}`);
+    for (const table of tableNames) database.exec(legacyActorSidecarDefinitions[table]);
+    database
+      .prepare(`
+        INSERT INTO auldric_marketing_auth_schema (
+          namespace, version, schema_fingerprint
+        ) VALUES (?, 1, ?)
+      `)
+      .run("auldric-marketing-connect-actor", fingerprint);
+    database
+      .prepare(`
+        INSERT INTO auldric_marketing_auth_cloud_link (
+          singleton, generation, issuer, subject, signed_carrier
+        ) VALUES (1, ?, ?, ?, ?)
+      `)
+      .run(
+        "legacy-generation",
+        "https://relay.example.test",
+        "legacy-user",
+        "legacy-signed-carrier",
+      );
+    database
+      .prepare(`
+        INSERT INTO auldric_marketing_auth_session_actor (
+          session_id, generation, signed_carrier
+        ) VALUES (?, ?, ?)
+      `)
+      .run("legacy-session", "legacy-generation", "legacy-signed-carrier");
+    database.exec("COMMIT");
+  } catch (cause) {
+    try {
+      database.exec("ROLLBACK");
+    } catch {
+      // Preserve the original fixture construction failure.
+    }
+    throw cause;
+  } finally {
+    database.close();
+  }
+}
 
 it.layer(NodeServices.layer)("Auldric verified T3 actor seam", (it) => {
   it.effect("keeps legacy Connect subjects actorless and rejects unsigned private carriers", () =>
@@ -236,7 +394,7 @@ it.layer(NodeServices.layer)("Auldric verified T3 actor seam", (it) => {
         issuer: "https://relay.example.test",
         subject: "user_123",
       };
-      yield* actorProvenance.establishLink(actor);
+      yield* establishNativeLink(actorProvenance, actor);
       const signedCarrier = yield* actorProvenance.issueCarrier(actor);
       const issued = yield* sessions.issue({
         method: "dpop-access-token",
@@ -269,7 +427,7 @@ it.layer(NodeServices.layer)("Auldric verified T3 actor seam", (it) => {
       const sessions = yield* SessionStore.SessionStore;
       const actorProvenance = yield* AuldricConnectActorProvenance.AuldricConnectActorProvenance;
       const identity = { issuer: "https://relay.example.test", subject: "user_123" };
-      yield* actorProvenance.establishLink(identity);
+      yield* establishNativeLink(actorProvenance, identity);
       const signedCarrier = yield* actorProvenance.issueCarrier(identity);
       const issued = yield* sessions.issue({
         method: "bearer-access-token",
@@ -396,7 +554,7 @@ it.layer(NodeServices.layer)("Auldric verified T3 actor seam", (it) => {
       });
 
       const before = yield* schemaDigest();
-      yield* actorProvenance.establishLink(identity);
+      yield* establishNativeLink(actorProvenance, identity);
       yield* actorProvenance.issueCarrier(identity);
       const after = yield* schemaDigest();
       const sidecarMode = NodeFS.statSync(actorProvenance.databasePath).mode & 0o777;
@@ -427,12 +585,44 @@ it.layer(NodeServices.layer)("Auldric verified T3 actor seam", (it) => {
       yield* sql`DROP TABLE effect_sql_migrations`;
 
       const reopened = yield* AuldricConnectActorProvenance.make;
-      const result = yield* reopened
-        .establishLink({ issuer: "https://relay.example.test", subject: "user_123" })
-        .pipe(Effect.result);
+      const result = yield* establishNativeLink(reopened, {
+        issuer: "https://relay.example.test",
+        subject: "user_123",
+      }).pipe(Effect.result);
 
       expect(Result.isFailure(result)).toBe(true);
       expect(NodeFS.existsSync(reopened.databasePath)).toBe(false);
+    }).pipe(Effect.provide(makeSessionStoreWithSecretsLayer())),
+  );
+
+  it.effect("migrates exact v1 actor state to actorless v2 without preserving old authority", () =>
+    Effect.gen(function* () {
+      const actorProvenance = yield* AuldricConnectActorProvenance.AuldricConnectActorProvenance;
+      replaceWithExactLegacyActorSidecar(actorProvenance.databasePath);
+
+      const reopened = yield* AuldricConnectActorProvenance.make;
+      const snapshot = readAuthSidecarSnapshot(reopened.databasePath);
+      const ledgerRows = snapshot.tableRows.auldric_marketing_auth_schema as ReadonlyArray<{
+        readonly version?: number;
+      }>;
+
+      expect(ledgerRows).toHaveLength(1);
+      expect(ledgerRows[0]?.version).toBe(2);
+      expect(snapshot.tableRows.auldric_marketing_auth_cloud_link).toEqual([]);
+      expect(snapshot.tableRows.auldric_marketing_auth_session_actor).toEqual([]);
+      const database = new NodeSqlite.DatabaseSync(reopened.databasePath);
+      const linkColumns = database
+        .prepare("PRAGMA table_info(auldric_marketing_auth_cloud_link)")
+        .all()
+        .map((row) => (row as { readonly name: string }).name);
+      database.close();
+      expect(linkColumns).toEqual([
+        "singleton",
+        "generation",
+        "relay_url",
+        "issuer",
+        "native_fingerprint",
+      ]);
     }).pipe(Effect.provide(makeSessionStoreWithSecretsLayer())),
   );
 
@@ -441,7 +631,7 @@ it.layer(NodeServices.layer)("Auldric verified T3 actor seam", (it) => {
       const sessions = yield* SessionStore.SessionStore;
       const actorProvenance = yield* AuldricConnectActorProvenance.AuldricConnectActorProvenance;
       const identity = { issuer: "https://relay.example.test", subject: "user_123" };
-      yield* actorProvenance.establishLink(identity);
+      yield* establishNativeLink(actorProvenance, identity);
       const firstCarrier = yield* actorProvenance.issueCarrier(identity);
       const first = yield* sessions.issue({
         method: "dpop-access-token",
@@ -454,7 +644,7 @@ it.layer(NodeServices.layer)("Auldric verified T3 actor seam", (it) => {
         "user_123",
       );
 
-      yield* actorProvenance.establishLink(identity);
+      yield* establishNativeLink(actorProvenance, identity);
       const relinkedCarrier = yield* actorProvenance.issueCarrier(identity);
       expect(relinkedCarrier).not.toBe(firstCarrier);
       expect((yield* sessions.verify(first.token)).verifiedActor).toBeUndefined();
@@ -472,7 +662,7 @@ it.layer(NodeServices.layer)("Auldric verified T3 actor seam", (it) => {
       expect(Option.isNone(yield* sessions.resolveVerifiedActor(first.sessionId))).toBe(true);
       expect(Option.isNone(yield* sessions.resolveVerifiedActor(relinked.sessionId))).toBe(true);
 
-      yield* actorProvenance.establishLink(identity);
+      yield* establishNativeLink(actorProvenance, identity);
       const secondCarrier = yield* actorProvenance.issueCarrier(identity);
       expect(secondCarrier).not.toBe(relinkedCarrier);
       const staleError = yield* sessions
@@ -495,12 +685,73 @@ it.layer(NodeServices.layer)("Auldric verified T3 actor seam", (it) => {
     }).pipe(Effect.provide(makeSessionStoreWithSecretsLayer())),
   );
 
+  it.effect("fails closed when native Connect state rolls back across a same-user relink", () =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const secrets = yield* ServerSecretStore.ServerSecretStore;
+      const actorProvenance = yield* AuldricConnectActorProvenance.AuldricConnectActorProvenance;
+      const identity = { issuer: "https://relay.example.test", subject: "same-user" };
+      const firstLink = yield* establishNativeLink(actorProvenance, identity, {
+        generation: "64cfc8c4-b2c6-4e89-a457-a23ce9f0c1b8",
+        environmentCredential: "first-link-credential",
+      });
+      const firstCarrier = yield* actorProvenance.issueCarrier(identity);
+      const firstSession = yield* sessions.issue({
+        method: "dpop-access-token",
+        subject: firstCarrier,
+        proofKeyThumbprint: "proof-key-thumbprint",
+      });
+
+      const secondLink = yield* establishNativeLink(actorProvenance, identity, {
+        generation: "530c39b7-50b9-4656-8ed4-8f5ad16ad377",
+        environmentCredential: "second-link-credential",
+      });
+      const secondCarrier = yield* actorProvenance.issueCarrier(identity);
+      const secondSession = yield* sessions.issue({
+        method: "dpop-access-token",
+        subject: secondCarrier,
+        proofKeyThumbprint: "proof-key-thumbprint",
+      });
+      expect((yield* sessions.verify(secondSession.token)).verifiedActor?.subject).toBe(
+        "same-user",
+      );
+
+      yield* persistNativeLink(firstLink);
+      expect(
+        Result.isFailure(
+          yield* actorProvenance.resolve(secondSession.sessionId).pipe(Effect.result),
+        ),
+      ).toBe(true);
+      expect((yield* sessions.verify(secondSession.token)).verifiedActor).toBeUndefined();
+      expect(
+        Result.isFailure(yield* actorProvenance.issueCarrier(identity).pipe(Effect.result)),
+      ).toBe(true);
+      expect(Option.isNone(yield* sessions.resolveVerifiedActor(firstSession.sessionId))).toBe(
+        true,
+      );
+
+      yield* persistNativeLink(secondLink);
+      expect((yield* sessions.verify(secondSession.token)).verifiedActor?.subject).toBe(
+        "same-user",
+      );
+
+      yield* secrets.remove(CLOUD_LINKED_USER_ID);
+      expect((yield* sessions.verify(secondSession.token)).verifiedActor).toBeUndefined();
+      yield* persistNativeLink(secondLink);
+      yield* secrets.set(
+        AULDRIC_MARKETING_CONNECT_LINK_EPOCH_SECRET,
+        new TextEncoder().encode('{"schemaVersion":1,"generation":"corrupt"}'),
+      );
+      expect((yield* sessions.verify(secondSession.token)).verifiedActor).toBeUndefined();
+    }).pipe(Effect.provide(makeSessionStoreWithSecretsLayer())),
+  );
+
   it.effect("projects tampered or forward sidecar state as actorless without breaking Dev", () =>
     Effect.gen(function* () {
       const sessions = yield* SessionStore.SessionStore;
       const actorProvenance = yield* AuldricConnectActorProvenance.AuldricConnectActorProvenance;
       const identity = { issuer: "https://relay.example.test", subject: "user_123" };
-      yield* actorProvenance.establishLink(identity);
+      yield* establishNativeLink(actorProvenance, identity);
       const carrier = yield* actorProvenance.issueCarrier(identity);
       const issued = yield* sessions.issue({
         method: "dpop-access-token",
@@ -533,7 +784,7 @@ it.layer(NodeServices.layer)("Auldric verified T3 actor seam", (it) => {
       const sessions = yield* SessionStore.SessionStore;
       const actorProvenance = yield* AuldricConnectActorProvenance.AuldricConnectActorProvenance;
       const identity = { issuer: "https://relay.example.test", subject: "user_123" };
-      yield* actorProvenance.establishLink(identity);
+      yield* establishNativeLink(actorProvenance, identity);
       const carrier = yield* actorProvenance.issueCarrier(identity);
       const issued = yield* sessions.issue({
         method: "dpop-access-token",
@@ -563,7 +814,7 @@ it.layer(NodeServices.layer)("Auldric verified T3 actor seam", (it) => {
       const firstStore = yield* AuldricConnectActorProvenance.make;
       const secondStore = yield* AuldricConnectActorProvenance.make;
       const identity = { issuer: "https://relay.example.test", subject: "user_123" };
-      yield* firstStore.establishLink(identity);
+      yield* establishNativeLink(firstStore, identity);
       const mintEntered = yield* Deferred.make<void>();
       const releaseMint = yield* Deferred.make<void>();
       const unlinkFinished = yield* Deferred.make<void>();
@@ -597,7 +848,7 @@ it.layer(NodeServices.layer)("Auldric verified T3 actor seam", (it) => {
     Effect.gen(function* () {
       const actorProvenance = yield* AuldricConnectActorProvenance.AuldricConnectActorProvenance;
       const identity = { issuer: "https://relay.example.test", subject: "user_123" };
-      yield* actorProvenance.establishLink(identity);
+      yield* establishNativeLink(actorProvenance, identity);
       const carrier = yield* actorProvenance.issueCarrier(identity);
       const nativeCreated = yield* Ref.make(false);
       const nativeRevoked = yield* Ref.make(false);
@@ -642,9 +893,10 @@ it.layer(NodeServices.layer)("Auldric verified T3 actor seam", (it) => {
       const before = readAuthSidecarSnapshot(actorProvenance.databasePath);
 
       const reopened = yield* AuldricConnectActorProvenance.make;
-      const result = yield* reopened
-        .establishLink({ issuer: "https://relay.example.test", subject: "user_123" })
-        .pipe(Effect.result);
+      const result = yield* establishNativeLink(reopened, {
+        issuer: "https://relay.example.test",
+        subject: "user_123",
+      }).pipe(Effect.result);
 
       expect(Result.isFailure(result)).toBe(true);
       expect(readAuthSidecarSnapshot(actorProvenance.databasePath)).toEqual(before);
@@ -656,14 +908,15 @@ it.layer(NodeServices.layer)("Auldric verified T3 actor seam", (it) => {
       const actorProvenance = yield* AuldricConnectActorProvenance.AuldricConnectActorProvenance;
       const database = new NodeSqlite.DatabaseSync(actorProvenance.databasePath);
       database.exec("PRAGMA ignore_check_constraints = ON");
-      database.prepare("UPDATE auldric_marketing_auth_schema SET version = 2").run();
+      database.prepare("UPDATE auldric_marketing_auth_schema SET version = 3").run();
       database.close();
       const before = readAuthSidecarSnapshot(actorProvenance.databasePath);
 
       const reopened = yield* AuldricConnectActorProvenance.make;
-      const result = yield* reopened
-        .establishLink({ issuer: "https://relay.example.test", subject: "user_123" })
-        .pipe(Effect.result);
+      const result = yield* establishNativeLink(reopened, {
+        issuer: "https://relay.example.test",
+        subject: "user_123",
+      }).pipe(Effect.result);
 
       expect(Result.isFailure(result)).toBe(true);
       expect(readAuthSidecarSnapshot(actorProvenance.databasePath)).toEqual(before);
@@ -683,9 +936,10 @@ it.layer(NodeServices.layer)("Auldric verified T3 actor seam", (it) => {
       const before = readAuthSidecarSnapshot(actorProvenance.databasePath);
 
       const reopened = yield* AuldricConnectActorProvenance.make;
-      const result = yield* reopened
-        .establishLink({ issuer: "https://relay.example.test", subject: "user_123" })
-        .pipe(Effect.result);
+      const result = yield* establishNativeLink(reopened, {
+        issuer: "https://relay.example.test",
+        subject: "user_123",
+      }).pipe(Effect.result);
 
       expect(Result.isFailure(result)).toBe(true);
       expect(readAuthSidecarSnapshot(actorProvenance.databasePath)).toEqual(before);
@@ -713,9 +967,10 @@ it.layer(NodeServices.layer)("Auldric verified T3 actor seam", (it) => {
       NodeFS.linkSync(config.dbPath, actorProvenance.databasePath);
 
       const reopened = yield* AuldricConnectActorProvenance.make;
-      const result = yield* reopened
-        .establishLink({ issuer: "https://relay.example.test", subject: "user_123" })
-        .pipe(Effect.result);
+      const result = yield* establishNativeLink(reopened, {
+        issuer: "https://relay.example.test",
+        subject: "user_123",
+      }).pipe(Effect.result);
 
       expect(Result.isFailure(result)).toBe(true);
       expect(
@@ -801,9 +1056,10 @@ it.layer(NodeServices.layer)("Auldric verified T3 actor seam", (it) => {
       const reopened = yield* AuldricConnectActorProvenance.make.pipe(
         Effect.provideService(AuldricMarketingStateRoot.AuldricMarketingStateRoot, root),
       );
-      const result = yield* reopened
-        .establishLink({ issuer: "https://relay.example.test", subject: "user_123" })
-        .pipe(Effect.result);
+      const result = yield* establishNativeLink(reopened, {
+        issuer: "https://relay.example.test",
+        subject: "user_123",
+      }).pipe(Effect.result);
 
       expect(Result.isFailure(result)).toBe(true);
       expect(NodeFS.statSync(actorProvenance.stateRoot).mode & 0o777).toBe(0o755);

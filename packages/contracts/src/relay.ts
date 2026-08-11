@@ -727,6 +727,16 @@ export const RelayProtectedResourceMetadata = Schema.Struct({
   dpop_signing_alg_values_supported: Schema.Array(Schema.Literal("ES256")),
 });
 
+export const RelayTrustMetadata = Schema.Struct({
+  schemaVersion: Schema.Literal(1),
+  relayIssuer: TrimmedNonEmptyString,
+  cloudMintPublicKey: TrimmedNonEmptyString,
+}).annotate({
+  description:
+    "TLS-authenticated relay identity and cloud-mint verification key published directly by the configured relay origin.",
+});
+export type RelayTrustMetadata = typeof RelayTrustMetadata.Type;
+
 export const RelayEnvironmentUnlinkParams = Schema.Struct({
   environmentId: EnvironmentId,
 });
@@ -882,6 +892,9 @@ export const RelayMetadataGroup = HttpApiGroup.make("metadata")
     HttpApiEndpoint.get("protectedResource", "/.well-known/oauth-protected-resource", {
       success: RelayProtectedResourceMetadata,
     }).annotate(OpenApi.Summary, "Read OAuth protected-resource metadata"),
+    HttpApiEndpoint.get("trust", "/.well-known/t3-connect-relay", {
+      success: RelayTrustMetadata,
+    }).annotate(OpenApi.Summary, "Read T3 Connect relay trust metadata"),
   )
   .annotate(OpenApi.Description, "OAuth and DPoP discovery metadata.");
 

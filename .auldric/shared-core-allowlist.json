@@ -53,8 +53,8 @@
     {
       "path": "apps/server/src/auth/AuldricConnectActorProvenance.ts",
       "owner": "#6",
-      "reason": "Keep signed Marketing actor provenance in an exact-schema sidecar outside T3 state.sqlite, with generation-bound lifecycle and fail-closed revalidation.",
-      "contentSha256": "70c4b63423a0fadffeb65208622b0263691092dd4d12b902ffd3293fc86f97a1",
+      "reason": "Keep signed Marketing actor provenance in an exact actorless-v2 sidecar outside T3 state.sqlite, bound to current native-link generation and fingerprint with fail-closed rollback revalidation.",
+      "contentSha256": "117de07fb589fd62cdb1b6cf193dd16e664571e1516d083ab89a06bec1877614",
       "expiresOn": "2026-09-10",
       "upstream": {
         "status": "pending",
@@ -67,7 +67,7 @@
       "path": "apps/server/src/auth/EnvironmentAuth.ts",
       "owner": "#6",
       "reason": "Sequence verified cloud-link lifecycle and proof-bound pairing through the private actor-provenance boundary.",
-      "contentSha256": "42e4e6cc04fe9a63ef864e9f537aed72caa33f5ea97f3344a3ec34791ef95af3",
+      "contentSha256": "40b5e6cf086c829fe9ede43e50c8f824bb59c06fbf08715ed50dc0c41c58aacd",
       "expiresOn": "2026-09-10",
       "upstream": {
         "status": "pending",
@@ -119,7 +119,7 @@
       "path": "apps/server/src/auth/auldric-verified-actor.test.ts",
       "owner": "#6",
       "reason": "Prove schema isolation, exact validation, lifecycle races, tamper handling, orphan cleanup, and Dev-safe actorless behavior.",
-      "contentSha256": "87ebc9a98ed5cce5a394fc7b4a3efc4bdb683aa6840c5284d7f9a9abd8c62b7a",
+      "contentSha256": "2487244e6746ea5a29b0eb27f14154408c1c3d1438ab955ffc0a695feb968a1f",
       "expiresOn": "2026-09-10",
       "upstream": {
         "status": "pending",
@@ -144,28 +144,28 @@
     {
       "path": "apps/server/src/cloud/http.ts",
       "owner": "#6",
-      "reason": "Establish or invalidate the verified cloud-link generation around native relay configuration without exposing the carrier.",
-      "contentSha256": "0c76fc100b73d1b7dd5ad0941c40de0c023f4e6cb2fdeb991ffa780632986d4d",
+      "reason": "Anchor forwarded relay configuration to directly fetched metadata, establish or invalidate an actorless native-link epoch, and hash signed replay identifiers before secret-store use.",
+      "contentSha256": "b2d80a49869a01b7d1c050c7e5f2e7c48d017257f0299e7f3dcd05149d425e82",
       "expiresOn": "2026-09-10",
       "upstream": {
         "status": "pending",
         "blocking": true,
         "proposal": "Propose the verified T3 Connect actor seam upstream after explicit user permission."
       },
-      "test": "pnpm --dir apps/server test src/server.test.ts -t 'serves the documented T3 Connect mint credential endpoint'"
+      "test": "pnpm --dir packages/contracts test src/relay.test.ts && pnpm --dir packages/contracts typecheck && pnpm --dir infra/relay test src/http/Api.test.ts && pnpm --dir infra/relay typecheck && pnpm --dir apps/server test src/cloud/AuldricRelayTrustAnchor.test.ts src/cloud/http.test.ts src/cloud/CliState.test.ts && pnpm --dir apps/server test src/server.test.ts -t 'relay config|cloud mint|cloud health|T3 Connect|cloud link state|unlinks local cloud' && pnpm --dir apps/server typecheck && pnpm --dir apps/web test src/cloud/linkEnvironment.test.ts && pnpm --dir apps/mobile test src/features/cloud/linkEnvironment.test.ts"
     },
     {
       "path": "apps/server/src/server.test.ts",
       "owner": "#6",
-      "reason": "Exercise real relay mint proof, DPoP HTTP authentication, WebSocket-ticket issuance, upgrade, and RPC use while proving carrier redaction.",
-      "contentSha256": "7a5b1acf7a1b1ad1dafbb8cf3ecf2b335799c8c96fee86a84baa0c10f9913443",
+      "reason": "Exercise attacker-key rejection plus real anchored relay mint proof, DPoP HTTP authentication, WebSocket-ticket issuance, upgrade, RPC use, and carrier redaction.",
+      "contentSha256": "e553bade297a9b83c3ae96e660cf9e5906ccd10044ebdc545df4238bc2654e70",
       "expiresOn": "2026-09-10",
       "upstream": {
         "status": "pending",
         "blocking": true,
         "proposal": "Propose the verified T3 Connect actor seam upstream after explicit user permission."
       },
-      "test": "pnpm --dir apps/server test src/server.test.ts -t 'serves the documented T3 Connect mint credential endpoint'"
+      "test": "pnpm --dir packages/contracts test src/relay.test.ts && pnpm --dir packages/contracts typecheck && pnpm --dir infra/relay test src/http/Api.test.ts && pnpm --dir infra/relay typecheck && pnpm --dir apps/server test src/cloud/AuldricRelayTrustAnchor.test.ts src/cloud/http.test.ts src/cloud/CliState.test.ts && pnpm --dir apps/server test src/server.test.ts -t 'relay config|cloud mint|cloud health|T3 Connect|cloud link state|unlinks local cloud' && pnpm --dir apps/server typecheck && pnpm --dir apps/web test src/cloud/linkEnvironment.test.ts && pnpm --dir apps/mobile test src/features/cloud/linkEnvironment.test.ts"
     },
     {
       "path": "packages/contracts/src/environmentHttp.ts",
@@ -262,7 +262,7 @@
       "path": "apps/server/src/auth/AuldricMarketingAuthorization.test.ts",
       "owner": "#6",
       "reason": "Prove the real lock-scoped canonical export rejects copied capabilities and established HTTP or WebSocket principals after native revocation, expiry, unlink, or relink.",
-      "contentSha256": "f3cb567de5f8607063a36deb812630d97d8c6d90cb4f4c165d02e08132ea41e0",
+      "contentSha256": "aeba46da70ab058983765c1209af359081db28c06d3fd240dbcf92c4e26c68ce",
       "expiresOn": "2026-09-10",
       "upstream": {
         "status": "pending",
@@ -274,15 +274,158 @@
     {
       "path": "apps/server/src/server.ts",
       "owner": "#6",
-      "reason": "Install the Marketing authorization service only after the native EnvironmentAuth layer and retain native authentication as the shared runtime authority.",
-      "contentSha256": "13222bb5288b768b5facb66443c4cb064d5d2853b9355cc2ed93aa99e81de388",
+      "reason": "Install independently fetched relay trust and Marketing authorization only at the native server adapter boundary while retaining native authentication as shared runtime authority.",
+      "contentSha256": "48485e84c9e5e31e53e0e33854a05c8eabb3bd32fa66b059c98b65905ad2e77e",
       "expiresOn": "2026-09-10",
       "upstream": {
         "status": "pending",
         "blocking": true,
         "proposal": "Propose the verified T3 Connect actor seam upstream after explicit user permission."
       },
-      "test": "pnpm --dir apps/server test src/auth/AuldricMarketingAuthorization.test.ts && pnpm --dir apps/server typecheck"
+      "test": "pnpm --dir packages/contracts test src/relay.test.ts && pnpm --dir packages/contracts typecheck && pnpm --dir infra/relay test src/http/Api.test.ts && pnpm --dir infra/relay typecheck && pnpm --dir apps/server test src/cloud/AuldricRelayTrustAnchor.test.ts src/cloud/http.test.ts src/cloud/CliState.test.ts && pnpm --dir apps/server test src/server.test.ts -t 'relay config|cloud mint|cloud health|T3 Connect|cloud link state|unlinks local cloud' && pnpm --dir apps/server typecheck && pnpm --dir apps/web test src/cloud/linkEnvironment.test.ts && pnpm --dir apps/mobile test src/features/cloud/linkEnvironment.test.ts"
+    },
+    {
+      "path": "apps/server/src/auth/AuldricConnectLinkState.ts",
+      "owner": "#6",
+      "reason": "Canonicalize the independently anchored relay key and native Connect link material, then bind an exact local generation and fingerprint without carrying an actor.",
+      "contentSha256": "49b89d92e5a242f4297a6b4d058068d5b9e6012eaec2137ea2027d4f2be36bc4",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the independently anchored verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir packages/contracts test src/relay.test.ts && pnpm --dir packages/contracts typecheck && pnpm --dir infra/relay test src/http/Api.test.ts && pnpm --dir infra/relay typecheck && pnpm --dir apps/server test src/cloud/AuldricRelayTrustAnchor.test.ts src/cloud/http.test.ts src/cloud/CliState.test.ts && pnpm --dir apps/server test src/server.test.ts -t 'relay config|cloud mint|cloud health|T3 Connect|cloud link state|unlinks local cloud' && pnpm --dir apps/server typecheck && pnpm --dir apps/web test src/cloud/linkEnvironment.test.ts && pnpm --dir apps/mobile test src/features/cloud/linkEnvironment.test.ts"
+    },
+    {
+      "path": "apps/server/src/cloud/AuldricRelayTrustAnchor.test.ts",
+      "owner": "#6",
+      "reason": "Prove exact-origin metadata fetch, issuer and Ed25519 key matching, redirect and malformed-metadata rejection, and caller-installed-key denial.",
+      "contentSha256": "c00a50bd35d753ec5946f15f4f0ebbb5d313117b1e1a97138fa1a1fe38b36db7",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the independently anchored verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir packages/contracts test src/relay.test.ts && pnpm --dir packages/contracts typecheck && pnpm --dir infra/relay test src/http/Api.test.ts && pnpm --dir infra/relay typecheck && pnpm --dir apps/server test src/cloud/AuldricRelayTrustAnchor.test.ts src/cloud/http.test.ts src/cloud/CliState.test.ts && pnpm --dir apps/server test src/server.test.ts -t 'relay config|cloud mint|cloud health|T3 Connect|cloud link state|unlinks local cloud' && pnpm --dir apps/server typecheck && pnpm --dir apps/web test src/cloud/linkEnvironment.test.ts && pnpm --dir apps/mobile test src/features/cloud/linkEnvironment.test.ts"
+    },
+    {
+      "path": "apps/server/src/cloud/AuldricRelayTrustAnchor.ts",
+      "owner": "#6",
+      "reason": "Fetch typed relay trust metadata directly from the exact configured HTTPS relay and reject caller-forwarded issuer or key authority.",
+      "contentSha256": "5d7af3db43fcedf800487e45bd5f41883f1cb23beee53fa17773378cd3e6c2f5",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the independently anchored verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir packages/contracts test src/relay.test.ts && pnpm --dir packages/contracts typecheck && pnpm --dir infra/relay test src/http/Api.test.ts && pnpm --dir infra/relay typecheck && pnpm --dir apps/server test src/cloud/AuldricRelayTrustAnchor.test.ts src/cloud/http.test.ts src/cloud/CliState.test.ts && pnpm --dir apps/server test src/server.test.ts -t 'relay config|cloud mint|cloud health|T3 Connect|cloud link state|unlinks local cloud' && pnpm --dir apps/server typecheck && pnpm --dir apps/web test src/cloud/linkEnvironment.test.ts && pnpm --dir apps/mobile test src/features/cloud/linkEnvironment.test.ts"
+    },
+    {
+      "path": "apps/server/src/cloud/CliState.test.ts",
+      "owner": "#6",
+      "reason": "Prove native CLI unlink cleanup also removes the Marketing link epoch marker.",
+      "contentSha256": "26a6e25ccf21bbee1df6eaf2869f208826d555eb99658c93c4362aff569d33fc",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the independently anchored verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir packages/contracts test src/relay.test.ts && pnpm --dir packages/contracts typecheck && pnpm --dir infra/relay test src/http/Api.test.ts && pnpm --dir infra/relay typecheck && pnpm --dir apps/server test src/cloud/AuldricRelayTrustAnchor.test.ts src/cloud/http.test.ts src/cloud/CliState.test.ts && pnpm --dir apps/server test src/server.test.ts -t 'relay config|cloud mint|cloud health|T3 Connect|cloud link state|unlinks local cloud' && pnpm --dir apps/server typecheck && pnpm --dir apps/web test src/cloud/linkEnvironment.test.ts && pnpm --dir apps/mobile test src/features/cloud/linkEnvironment.test.ts"
+    },
+    {
+      "path": "apps/server/src/cloud/CliState.ts",
+      "owner": "#6",
+      "reason": "Remove the Marketing link epoch when native CLI reconciliation clears persisted Connect link state.",
+      "contentSha256": "e99f6fc71f923e965fc305fb38a382f0fc9348c32e6eecafc46b92ac4eaceb11",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the independently anchored verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir packages/contracts test src/relay.test.ts && pnpm --dir packages/contracts typecheck && pnpm --dir infra/relay test src/http/Api.test.ts && pnpm --dir infra/relay typecheck && pnpm --dir apps/server test src/cloud/AuldricRelayTrustAnchor.test.ts src/cloud/http.test.ts src/cloud/CliState.test.ts && pnpm --dir apps/server test src/server.test.ts -t 'relay config|cloud mint|cloud health|T3 Connect|cloud link state|unlinks local cloud' && pnpm --dir apps/server typecheck && pnpm --dir apps/web test src/cloud/linkEnvironment.test.ts && pnpm --dir apps/mobile test src/features/cloud/linkEnvironment.test.ts"
+    },
+    {
+      "path": "apps/server/src/cloud/config.ts",
+      "owner": "#6",
+      "reason": "Name the native secret-store epoch marker that binds current Connect link material to the isolated Marketing sidecar.",
+      "contentSha256": "257d319f64c29ed6b603fa3583b9f135b1539f56d4c21317c0b4ba6b3838dfbc",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the independently anchored verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir packages/contracts test src/relay.test.ts && pnpm --dir packages/contracts typecheck && pnpm --dir infra/relay test src/http/Api.test.ts && pnpm --dir infra/relay typecheck && pnpm --dir apps/server test src/cloud/AuldricRelayTrustAnchor.test.ts src/cloud/http.test.ts src/cloud/CliState.test.ts && pnpm --dir apps/server test src/server.test.ts -t 'relay config|cloud mint|cloud health|T3 Connect|cloud link state|unlinks local cloud' && pnpm --dir apps/server typecheck && pnpm --dir apps/web test src/cloud/linkEnvironment.test.ts && pnpm --dir apps/mobile test src/features/cloud/linkEnvironment.test.ts"
+    },
+    {
+      "path": "apps/server/src/cloud/http.test.ts",
+      "owner": "#6",
+      "reason": "Prove hashed replay-name containment and end-to-end CLI reconciliation through independently fetched relay metadata.",
+      "contentSha256": "331580e981ddfc889f45c64b48b372b5b557a4fc9622b6d67155b1d68d7966ac",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the independently anchored verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir packages/contracts test src/relay.test.ts && pnpm --dir packages/contracts typecheck && pnpm --dir infra/relay test src/http/Api.test.ts && pnpm --dir infra/relay typecheck && pnpm --dir apps/server test src/cloud/AuldricRelayTrustAnchor.test.ts src/cloud/http.test.ts src/cloud/CliState.test.ts && pnpm --dir apps/server test src/server.test.ts -t 'relay config|cloud mint|cloud health|T3 Connect|cloud link state|unlinks local cloud' && pnpm --dir apps/server typecheck && pnpm --dir apps/web test src/cloud/linkEnvironment.test.ts && pnpm --dir apps/mobile test src/features/cloud/linkEnvironment.test.ts"
+    },
+    {
+      "path": "infra/relay/src/http/Api.test.ts",
+      "owner": "#6",
+      "reason": "Serve and decode the typed public relay trust document through the real well-known API route.",
+      "contentSha256": "19856dea57c99ef361489e7b03e990eaeab6f48d1c07354cef0966e6df994343",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the independently anchored verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir packages/contracts test src/relay.test.ts && pnpm --dir packages/contracts typecheck && pnpm --dir infra/relay test src/http/Api.test.ts && pnpm --dir infra/relay typecheck && pnpm --dir apps/server test src/cloud/AuldricRelayTrustAnchor.test.ts src/cloud/http.test.ts src/cloud/CliState.test.ts && pnpm --dir apps/server test src/server.test.ts -t 'relay config|cloud mint|cloud health|T3 Connect|cloud link state|unlinks local cloud' && pnpm --dir apps/server typecheck && pnpm --dir apps/web test src/cloud/linkEnvironment.test.ts && pnpm --dir apps/mobile test src/features/cloud/linkEnvironment.test.ts"
+    },
+    {
+      "path": "infra/relay/src/http/Api.ts",
+      "owner": "#6",
+      "reason": "Publish the relay's configured issuer and cloud-mint public key at a typed no-store well-known endpoint.",
+      "contentSha256": "166ccdcbddf79e2af5d55251e250246da1901b21606cd5c3dc70479a605daeae",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the independently anchored verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir packages/contracts test src/relay.test.ts && pnpm --dir packages/contracts typecheck && pnpm --dir infra/relay test src/http/Api.test.ts && pnpm --dir infra/relay typecheck && pnpm --dir apps/server test src/cloud/AuldricRelayTrustAnchor.test.ts src/cloud/http.test.ts src/cloud/CliState.test.ts && pnpm --dir apps/server test src/server.test.ts -t 'relay config|cloud mint|cloud health|T3 Connect|cloud link state|unlinks local cloud' && pnpm --dir apps/server typecheck && pnpm --dir apps/web test src/cloud/linkEnvironment.test.ts && pnpm --dir apps/mobile test src/features/cloud/linkEnvironment.test.ts"
+    },
+    {
+      "path": "packages/contracts/src/relay.test.ts",
+      "owner": "#6",
+      "reason": "Register the unauthenticated relay trust endpoint in the generated OpenAPI contract.",
+      "contentSha256": "0f27d3573bd7819e2b090e6232589ad8bc7c87de56e5eefa89199ce1b1273705",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the independently anchored verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir packages/contracts test src/relay.test.ts && pnpm --dir packages/contracts typecheck && pnpm --dir infra/relay test src/http/Api.test.ts && pnpm --dir infra/relay typecheck && pnpm --dir apps/server test src/cloud/AuldricRelayTrustAnchor.test.ts src/cloud/http.test.ts src/cloud/CliState.test.ts && pnpm --dir apps/server test src/server.test.ts -t 'relay config|cloud mint|cloud health|T3 Connect|cloud link state|unlinks local cloud' && pnpm --dir apps/server typecheck && pnpm --dir apps/web test src/cloud/linkEnvironment.test.ts && pnpm --dir apps/mobile test src/features/cloud/linkEnvironment.test.ts"
+    },
+    {
+      "path": "packages/contracts/src/relay.ts",
+      "owner": "#6",
+      "reason": "Define the versioned relay trust metadata and typed public well-known endpoint without user identity fields.",
+      "contentSha256": "e16b81c85d1719498c3828ca266333a651e7cec8e4875c4039f2392e181dd025",
+      "expiresOn": "2026-09-10",
+      "upstream": {
+        "status": "pending",
+        "blocking": true,
+        "proposal": "Propose the independently anchored verified T3 Connect actor seam upstream after explicit user permission."
+      },
+      "test": "pnpm --dir packages/contracts test src/relay.test.ts && pnpm --dir packages/contracts typecheck && pnpm --dir infra/relay test src/http/Api.test.ts && pnpm --dir infra/relay typecheck && pnpm --dir apps/server test src/cloud/AuldricRelayTrustAnchor.test.ts src/cloud/http.test.ts src/cloud/CliState.test.ts && pnpm --dir apps/server test src/server.test.ts -t 'relay config|cloud mint|cloud health|T3 Connect|cloud link state|unlinks local cloud' && pnpm --dir apps/server typecheck && pnpm --dir apps/web test src/cloud/linkEnvironment.test.ts && pnpm --dir apps/mobile test src/features/cloud/linkEnvironment.test.ts"
     }
   ]
 }

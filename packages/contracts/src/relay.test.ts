@@ -13,4 +13,12 @@ describe("RelayApi security", () => {
       description: "DPoP-bound access token. Requests must also include the DPoP proof JWT header.",
     });
   });
+
+  it("publishes the relay trust anchor as an unauthenticated well-known endpoint", () => {
+    const document = OpenApi.fromApi(RelayApi);
+    const operation = document.paths?.["/.well-known/t3-connect-relay"]?.get;
+
+    expect(operation?.security).toEqual([]);
+    expect(operation?.responses?.["200"]).toBeDefined();
+  });
 });

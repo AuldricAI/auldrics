@@ -508,9 +508,7 @@ export class EnvironmentAuth extends Context.Service<
       baseUrl: string,
     ) => Effect.Effect<string, ServerAuthInternalError>;
     /** Native cloud lifecycle hooks; these never grant a client-visible actor claim. */
-    readonly establishVerifiedActorCloudLink: (
-      identity: ConnectCloudUserIdentity,
-    ) => Effect.Effect<void, ServerAuthInternalError>;
+    readonly establishVerifiedActorCloudLink: Effect.Effect<void, ServerAuthInternalError>;
     readonly invalidateVerifiedActorCloudLink: Effect.Effect<void, ServerAuthInternalError>;
     readonly createVerifiedActorPairingLink: (input: {
       readonly identity: ConnectCloudUserIdentity;
@@ -961,8 +959,7 @@ export const make = Effect.gen(function* () {
   const mapActorProvenanceError = (cause: unknown) => new ServerAuthActorProvenanceError({ cause });
 
   const establishVerifiedActorCloudLink: EnvironmentAuth["Service"]["establishVerifiedActorCloudLink"] =
-    (identity) =>
-      actorProvenance.establishLink(identity).pipe(Effect.mapError(mapActorProvenanceError));
+    actorProvenance.establishLink.pipe(Effect.mapError(mapActorProvenanceError));
 
   const invalidateVerifiedActorCloudLink: EnvironmentAuth["Service"]["invalidateVerifiedActorCloudLink"] =
     actorProvenance.invalidateLink.pipe(Effect.mapError(mapActorProvenanceError));

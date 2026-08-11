@@ -22,9 +22,12 @@ machine-verifiable baseline.
   information site at `apps/auldric-public`. The Auldric site defaults to noindex and exposes no
   access, collection, price, or download without verified publication inputs.
 - The issue #5 Marketing identity-routing and physical organization-database foundation in
-  `packages/auldric-marketing-domain`, plus issue #6's server-only verified-actor composition and
-  viewer/editor/reviewer/approver policy. It revalidates native session, sidecar actor, membership,
-  and role per operation. No Marketing RPC or invitation UI consumes it yet.
+  `packages/auldric-marketing-domain`, plus issue #6's preparatory server-only verified-actor
+  composition and viewer/editor/reviewer/approver policy. It independently fetches relay trust
+  metadata and revalidates native link state, sidecar actor, session, membership, and role per
+  operation. The generic T3 verified-actor seam remains a blocking pending upstream proposal until
+  the user permits outreach and maintainers accept it; a production relay must also serve matching
+  metadata. No Marketing RPC or invitation UI consumes it yet.
 - The issue #8 canonical Marketing persistence foundation in the same package: organization-local
   heads and immutable revisions for sources, workflow instances, plans, artifacts, saved outputs,
   reviews, decisions, and next actions, with expected-version conflicts, idempotency, typed lineage,
@@ -37,17 +40,17 @@ machine-verifiable baseline.
 
 ## Capability status
 
-| Capability                                          | Owner    | Current status                                                                                                 |
-| --------------------------------------------------- | -------- | -------------------------------------------------------------------------------------------------------------- |
-| Explicit `dev \| marketing` product-domain seam     | #4       | Boundary implemented; #21 UI pending                                                                           |
-| Marketing identities and authorization              | #5, #6   | Storage, verified actor, role matrix, and server composition implemented; RPC and invitation consumers pending |
-| Canonical organization-owned Marketing persistence  | #8       | Store/read-back foundation and role-at-action receipts implemented; UI composition pending                     |
-| Bounded Marketing evidence context                  | #9       | Not implemented                                                                                                |
-| Marketing continuity and immutable provenance       | #7, #11  | Not implemented                                                                                                |
-| Day 0, Marketing Strategy, GTM, and typed artifacts | #18, #19 | Not implemented                                                                                                |
-| Approved Marketing-to-Dev brief handoff             | #20      | Not implemented                                                                                                |
-| In-product Marketing UI                             | #13      | Not implemented                                                                                                |
-| Public Auldric information/access-state surface     | #27      | Static site; capabilities gated                                                                                |
+| Capability                                          | Owner    | Current status                                                                                                                                              |
+| --------------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Explicit `dev \| marketing` product-domain seam     | #4       | Boundary implemented; #21 UI pending                                                                                                                        |
+| Marketing identities and authorization              | #5, #6   | Storage and preparatory fail-closed actor/role composition implemented; upstream sign-off, relay metadata deployment, RPC, and invitation consumers pending |
+| Canonical organization-owned Marketing persistence  | #8       | Store/read-back foundation and role-at-action receipts implemented; UI composition pending                                                                  |
+| Bounded Marketing evidence context                  | #9       | Not implemented                                                                                                                                             |
+| Marketing continuity and immutable provenance       | #7, #11  | Not implemented                                                                                                                                             |
+| Day 0, Marketing Strategy, GTM, and typed artifacts | #18, #19 | Not implemented                                                                                                                                             |
+| Approved Marketing-to-Dev brief handoff             | #20      | Not implemented                                                                                                                                             |
+| In-product Marketing UI                             | #13      | Not implemented                                                                                                                                             |
+| Public Auldric information/access-state surface     | #27      | Static site; capabilities gated                                                                                                                             |
 
 Do not turn a target contract, donor document, mock, generated view, or completed legacy PR into a
 current-state claim. Capability becomes current only after its owning issue supplies implementation,

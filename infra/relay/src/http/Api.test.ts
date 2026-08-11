@@ -1,4 +1,5 @@
 import { createClerkClient, verifyToken } from "@clerk/backend";
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import { describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import * as Context from "effect/Context";
@@ -9,20 +10,30 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
+import * as HttpEffect from "effect/unstable/http/HttpEffect";
 import * as HttpRouter from "effect/unstable/http/HttpRouter";
+import * as HttpApi from "effect/unstable/httpapi/HttpApi";
+import * as HttpApiBuilder from "effect/unstable/httpapi/HttpApiBuilder";
 import * as HttpServerRequest from "effect/unstable/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/unstable/http/HttpServerResponse";
 import { EnvironmentId } from "@t3tools/contracts";
-import { RelayEnvironmentAuth } from "@t3tools/contracts/relay";
+import {
+  RelayEnvironmentAuth,
+  RelayMetadataGroup,
+  RelayTrustMetadata,
+} from "@t3tools/contracts/relay";
 
 import {
   RELAY_REQUEST_DEADLINE_MS,
   relayCors,
   relayDocsRedirectRoute,
   relayEnvironmentAuthLayer,
+  metadataApi,
   relayNotFoundRoute,
+  relayTrustMetadata,
   revokeEnvironmentLinkRecord,
   traceRelayHttpRequestWith,
   unlinkEnvironmentRecord,
@@ -58,6 +69,45 @@ const relaySettings: RelayConfiguration.RelayConfiguration["Service"] = {
   managedEndpointBaseDomain: undefined,
   managedEndpointNamespace: undefined,
 };
+const decodeRelayTrustMetadataJson = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(RelayTrustMetadata),
+);
+
+describe("relay trust metadata", () => {
+  it("publishes the configured issuer and mint key without request-shaped identity input", () => {
+    expect(relayTrustMetadata(relaySettings)).toEqual({
+      schemaVersion: 1,
+      relayIssuer: "https://relay.example.test",
+      cloudMintPublicKey: "cloud-mint-public-key",
+    });
+  });
+
+  it.effect("serves the typed trust document from the public well-known route", () =>
+    Effect.gen(function* () {
+      const MetadataOnlyApi = HttpApi.make("RelayApi").add(RelayMetadataGroup);
+      const routes = HttpApiBuilder.layer(MetadataOnlyApi).pipe(
+        Layer.provide(metadataApi),
+        Layer.provide(RelayConfiguration.layer(relaySettings)),
+      );
+      const httpEffect = yield* HttpRouter.toHttpEffect(routes);
+      const handler = HttpEffect.toWebHandler(httpEffect);
+      const response = yield* Effect.promise(() =>
+        handler(new Request("https://relay.example.test/.well-known/t3-connect-relay")),
+      );
+      const responseText = yield* Effect.promise(() => response.text());
+      const responseBody = yield* decodeRelayTrustMetadataJson(responseText);
+
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toContain("application/json");
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(responseBody).toEqual({
+        schemaVersion: 1,
+        relayIssuer: "https://relay.example.test",
+        cloudMintPublicKey: "cloud-mint-public-key",
+      });
+    }).pipe(Effect.provide(NodeHttpServer.layerHttpServices), Effect.scoped),
+  );
+});
 
 describe("relay client authentication", () => {
   it.effect("preserves the existing Clerk session JWT path", () =>
