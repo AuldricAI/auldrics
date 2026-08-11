@@ -1066,7 +1066,7 @@ function marketingAuditSubjectClaim(
 function marketingAuditObjectClaim(
   database: NodeSqlite.DatabaseSync,
   workspaceId: string,
-  object: MarketingAuditCanonicalWritePlan["object"],
+  object: MarketingCanonicalObjectIdentity,
 ): MarketingAuditObjectClaimRow | undefined {
   return database
     .prepare(
@@ -1705,6 +1705,24 @@ export function makeMarketingCanonicalStore<RequestAuthority>(
           return yield* Effect.try({
             try: () =>
               runTransaction(database, () => {
+                const auditObjectClaim = marketingAuditObjectClaim(
+                  database,
+                  selection.workspaceId,
+                  input.object,
+                );
+                if (
+                  auditObjectClaim !== undefined &&
+                  (auditWritePlan === undefined ||
+                    !isReservedMarketingAuditSchema(input.schema) ||
+                    auditWritePlan.aggregateId !== auditObjectClaim.aggregateId ||
+                    auditWritePlan.object.kind !== input.object.kind ||
+                    auditWritePlan.object.id !== input.object.id)
+                ) {
+                  throw new MarketingCanonicalConflictError({
+                    reason: "audit_object_already_claimed",
+                    object: input.object,
+                  });
+                }
                 const idempotency = database
                   .prepare(
                     `SELECT operation, payload_hash AS payloadHash,

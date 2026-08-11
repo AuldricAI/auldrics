@@ -38,7 +38,8 @@ provider, prompt, transport, or client integration is claimed here.
   claims. Immutable two-way object claims bind every aggregate to one review object and at most one
   decision object, with no cross-aggregate reuse. Reference and subject-claim targets require an
   exact artifact revision, reference and object-claim rows are immutable, references are sealed,
-  and migration neither fabricates audit history nor rewrites historical seal values.
+  and a schema trigger permanently reserves claimed review and decision objects for audit
+  revisions. Migration neither fabricates audit history nor rewrites historical seal values.
 - A server-held recovery capability binds one exact workspace and actor. It can promote that active
   actor only when a migrated organization has zero active approvers. Ordinary principals cannot
   invoke recovery, and demoting or revoking the final active approver fails closed.

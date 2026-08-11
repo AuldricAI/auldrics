@@ -551,27 +551,6 @@ export function makeMarketingAuditService<RequestAuthority>(config: {
       yield* readExactArtifact(input.requestAuthority, input.selection, input.previousSubject);
     }
     const previousPayload = yield* readPriorTransition(input);
-    if (
-      (input.action === "approve" || input.action === "reject") &&
-      Number(input.expectedVersion) > 0
-    ) {
-      yield* Effect.try({
-        try: () => {
-          if (
-            previousPayload === undefined ||
-            !("previousTransition" in previousPayload) ||
-            previousPayload.previousTransition.kind !== "decision" ||
-            previousPayload.previousTransition.reference.decisionId !== input.decisionId ||
-            Number(previousPayload.previousTransition.reference.revision.version) !==
-              Number(input.expectedVersion)
-          ) {
-            throw auditFailure("invalid_transition", input.action);
-          }
-        },
-        catch: (cause) =>
-          isAuditValidationError(cause) ? cause : auditFailure("invalid_transition", input.action),
-      });
-    }
     const beforeState = previousPayload?.afterState ?? "draft";
     const aggregateId =
       previousPayload?.aggregateId ??

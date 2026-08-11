@@ -34,6 +34,14 @@ cannot take another aggregate's review or select a new decision ID. Audit schema
 by the canonical store and require a module-private service capability, so neither the exported
 registry handler nor a generic canonical write can mint a transition.
 
+After reopening, the same aggregate may pass through requested changes, resubmission, and another
+completed review before the claimed decision records the final approval or rejection. The atomic
+head, rather than adjacency to the reopen receipt, proves that chain.
+
+Claimed review and decision objects also remain reserved for their matching audit schema and
+aggregate. A transaction-bound plan check and an exact schema trigger prevent a permissive generic
+registry fallback from appending a non-audit revision.
+
 Transitions persist with exact prior-transition and source references, expected object versions,
 idempotency, normalized rationale, and schema v5 child seals. Actor, role-at-action, and time come
 only from the authorized canonical database read-back. Verified artifact authorship and decision

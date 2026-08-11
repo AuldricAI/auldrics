@@ -360,6 +360,7 @@ function makeStores(
 
 function restoreExactV4Schema(database: NodeSqlite.DatabaseSync): void {
   database.exec(`
+    DROP TRIGGER auldric_canonical_revisions_reject_claimed_audit_object_schema;
     DROP TRIGGER auldric_marketing_audit_object_claims_immutable_delete;
     DROP TRIGGER auldric_marketing_audit_object_claims_immutable_update;
     DROP TRIGGER auldric_marketing_audit_object_claims_validate_insert;
@@ -1295,6 +1296,13 @@ describe("canonical Marketing organization store", () => {
       const auditObjectClaims = v5
         .prepare("SELECT COUNT(*) AS count FROM auldric_marketing_audit_object_claims")
         .get() as unknown as { readonly count: number };
+      const claimedObjectSchemaGuard = v5
+        .prepare(
+          `SELECT COUNT(*) AS count FROM sqlite_master
+           WHERE type = 'trigger'
+             AND name = 'auldric_canonical_revisions_reject_claimed_audit_object_schema'`,
+        )
+        .get() as unknown as { readonly count: number };
       v5.close();
       assert.deepEqual(after, before);
       assert.deepEqual(versions, [
@@ -1313,6 +1321,7 @@ describe("canonical Marketing organization store", () => {
       assert.equal(auditHeads.count, 0);
       assert.equal(auditClaims.count, 0);
       assert.equal(auditObjectClaims.count, 0);
+      assert.equal(claimedObjectSchemaGuard.count, 1);
     }),
   );
 
@@ -1371,6 +1380,13 @@ describe("canonical Marketing organization store", () => {
            WHERE type = 'trigger' AND name LIKE 'auldric_canonical_artifact_references_%'`,
         )
         .get() as unknown as { readonly count: number };
+      const claimedObjectSchemaGuard = inspection
+        .prepare(
+          `SELECT COUNT(*) AS count FROM sqlite_master
+           WHERE type = 'trigger'
+             AND name = 'auldric_canonical_revisions_reject_claimed_audit_object_schema'`,
+        )
+        .get() as unknown as { readonly count: number };
       const rolledBackTables = inspection
         .prepare(
           `SELECT name FROM sqlite_master
@@ -1386,6 +1402,7 @@ describe("canonical Marketing organization store", () => {
       assert.deepEqual(versions, [{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }]);
       assert.equal(retainedSql, malformedSql);
       assert.equal(v5Triggers.count, 0);
+      assert.equal(claimedObjectSchemaGuard.count, 0);
       assert.deepEqual(rolledBackTables, []);
 
       const spoofedRoot = makeRoot();
@@ -2404,6 +2421,7 @@ describe("canonical Marketing organization store", () => {
       const databasePath = organizationWorkspaceDatabasePath(root, owner.selection.organizationId);
       const database = new NodeSqlite.DatabaseSync(databasePath);
       database.exec(`
+        DROP TRIGGER auldric_canonical_revisions_reject_claimed_audit_object_schema;
         DROP TRIGGER auldric_marketing_audit_object_claims_immutable_delete;
         DROP TRIGGER auldric_marketing_audit_object_claims_immutable_update;
         DROP TRIGGER auldric_marketing_audit_object_claims_validate_insert;

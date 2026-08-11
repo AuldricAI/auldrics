@@ -359,9 +359,9 @@ describe("Marketing consequential audit service", () => {
             rationale: "Cannot skip the reopen transition",
           })
           .pipe(Effect.flip);
-        assert.equal(directFlip._tag, "MarketingAuditValidationError");
-        if (directFlip._tag === "MarketingAuditValidationError") {
-          assert.equal(directFlip.reason, "invalid_transition");
+        assert.equal(directFlip._tag, "MarketingCanonicalConflictError");
+        if (directFlip._tag === "MarketingCanonicalConflictError") {
+          assert.equal(directFlip.reason, "audit_aggregate_stale");
         }
 
         const reopened = yield* environment.service.recordApprovalTransition({
@@ -379,6 +379,25 @@ describe("Marketing consequential audit service", () => {
         });
         assert.equal(reopened.beforeState, "approved");
         assert.equal(reopened.afterState, "in-review");
+
+        const directReapproval = yield* environment.service
+          .recordApprovalTransition({
+            requestAuthority: owner,
+            selection: environment.selection,
+            decisionId,
+            canonicalKey: MarketingCanonicalKey.make("audit/approval/launch-brief"),
+            expectedVersion: MarketingExpectedVersion.make(2),
+            idempotencyKey: MarketingIdempotencyKey.make("audit-direct-reapprove-denied"),
+            subject,
+            previousTransition: { kind: "review", reference: completed.review },
+            action: "approve",
+            rationale: "Cannot approve while the aggregate is back in review",
+          })
+          .pipe(Effect.flip);
+        assert.equal(directReapproval._tag, "MarketingCanonicalConflictError");
+        if (directReapproval._tag === "MarketingCanonicalConflictError") {
+          assert.equal(directReapproval.reason, "audit_aggregate_stale");
+        }
 
         const rereviewed = yield* environment.service.recordReviewTransition({
           requestAuthority: reviewer,
@@ -858,6 +877,428 @@ describe("Marketing consequential audit service", () => {
           assert.equal(oldSubjectReclaim.reason, "audit_subject_already_claimed");
         }
       }),
+  );
+
+  it.effect.each(["approve", "reject"] as const)(
+    "allows a reopened aggregate through changes, resubmission, review, and $0",
+    (finalAction) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(now.epochMilliseconds);
+        const seed = finalAction === "approve" ? 200 : 230;
+        const environment = makeEnvironment(seed);
+        const owner = authority(seed, "approver");
+        const editor = authority(seed + 1, "editor");
+        const reviewer = authority(seed + 2, "reviewer");
+        yield* environment.workspaceStore.bootstrap({
+          requestAuthority: owner,
+          selection: environment.selection,
+          idempotencyKey: MarketingIdempotencyKey.make(`audit-cycle-${finalAction}-bootstrap`),
+        });
+        yield* environment.workspaceStore.join({
+          requestAuthority: editor,
+          selection: environment.selection,
+          role: "editor",
+        });
+        yield* environment.workspaceStore.join({
+          requestAuthority: reviewer,
+          selection: environment.selection,
+          role: "reviewer",
+        });
+
+        const artifactId = MarketingArtifactId.make(`mart_${uuid(seed + 10)}`);
+        const artifactV1 = yield* environment.canonicalStore.write({
+          requestAuthority: editor,
+          selection: environment.selection,
+          object: { kind: "artifact", id: artifactId },
+          canonicalKey: MarketingCanonicalKey.make(`artifacts/reopened-${finalAction}-cycle`),
+          expectedVersion: MarketingExpectedVersion.make(0),
+          idempotencyKey: MarketingIdempotencyKey.make(`audit-cycle-${finalAction}-artifact-v1`),
+          schema: {
+            key: MarketingCanonicalRegistryKey.make("artifact/basic"),
+            version: MarketingCanonicalVersion.make(1),
+          },
+          payload: { title: `Initial ${finalAction} cycle revision` },
+        });
+        const subjectV1 = {
+          artifactId,
+          revision: { revisionId: artifactV1.revisionId, version: artifactV1.version },
+        };
+        const reviewId = MarketingReviewId.make(`mrev_${uuid(seed + 11)}`);
+        const requested = yield* environment.service.recordReviewTransition({
+          requestAuthority: editor,
+          selection: environment.selection,
+          reviewId,
+          canonicalKey: MarketingCanonicalKey.make(`audit/review/reopened-${finalAction}-cycle`),
+          expectedVersion: MarketingExpectedVersion.make(0),
+          idempotencyKey: MarketingIdempotencyKey.make(`audit-cycle-${finalAction}-request`),
+          subject: subjectV1,
+          action: "request-review",
+          rationale: "Start the initial review",
+        });
+        const initiallyReviewed = yield* environment.service.recordReviewTransition({
+          requestAuthority: reviewer,
+          selection: environment.selection,
+          reviewId,
+          canonicalKey: MarketingCanonicalKey.make(`audit/review/reopened-${finalAction}-cycle`),
+          expectedVersion: MarketingExpectedVersion.make(1),
+          idempotencyKey: MarketingIdempotencyKey.make(`audit-cycle-${finalAction}-initial-review`),
+          subject: subjectV1,
+          previousTransition: { kind: "review", reference: requested.review },
+          action: "complete-review",
+          rationale: "Complete the initial review",
+        });
+        const decisionId = MarketingDecisionId.make(`mdec_${uuid(seed + 12)}`);
+        const initiallyApproved = yield* environment.service.recordApprovalTransition({
+          requestAuthority: owner,
+          selection: environment.selection,
+          decisionId,
+          canonicalKey: MarketingCanonicalKey.make(`audit/approval/reopened-${finalAction}-cycle`),
+          expectedVersion: MarketingExpectedVersion.make(0),
+          idempotencyKey: MarketingIdempotencyKey.make(
+            `audit-cycle-${finalAction}-initial-approval`,
+          ),
+          subject: subjectV1,
+          previousTransition: { kind: "review", reference: initiallyReviewed.review },
+          action: "approve",
+          rationale: "Approve before exercising the reopened cycle",
+        });
+        const reopened = yield* environment.service.recordApprovalTransition({
+          requestAuthority: owner,
+          selection: environment.selection,
+          decisionId,
+          canonicalKey: MarketingCanonicalKey.make(`audit/approval/reopened-${finalAction}-cycle`),
+          expectedVersion: MarketingExpectedVersion.make(1),
+          idempotencyKey: MarketingIdempotencyKey.make(`audit-cycle-${finalAction}-reopen`),
+          subject: subjectV1,
+          previousTransition: { kind: "decision", reference: initiallyApproved.decision },
+          action: "reopen",
+          rationale: "Reopen for a material revision",
+        });
+        const changesRequested = yield* environment.service.recordReviewTransition({
+          requestAuthority: reviewer,
+          selection: environment.selection,
+          reviewId,
+          canonicalKey: MarketingCanonicalKey.make(`audit/review/reopened-${finalAction}-cycle`),
+          expectedVersion: MarketingExpectedVersion.make(2),
+          idempotencyKey: MarketingIdempotencyKey.make(
+            `audit-cycle-${finalAction}-request-changes`,
+          ),
+          subject: subjectV1,
+          previousTransition: { kind: "decision", reference: reopened.decision },
+          action: "request-changes",
+          rationale: "Request a material revision after reopening",
+        });
+        const artifactV2 = yield* environment.canonicalStore.write({
+          requestAuthority: editor,
+          selection: environment.selection,
+          object: { kind: "artifact", id: artifactId },
+          canonicalKey: MarketingCanonicalKey.make(`artifacts/reopened-${finalAction}-cycle`),
+          expectedVersion: MarketingExpectedVersion.make(1),
+          idempotencyKey: MarketingIdempotencyKey.make(`audit-cycle-${finalAction}-artifact-v2`),
+          schema: {
+            key: MarketingCanonicalRegistryKey.make("artifact/basic"),
+            version: MarketingCanonicalVersion.make(1),
+          },
+          payload: { title: `Revised ${finalAction} cycle artifact` },
+        });
+        const subjectV2 = {
+          artifactId,
+          revision: { revisionId: artifactV2.revisionId, version: artifactV2.version },
+        };
+        const resubmitted = yield* environment.service.recordReviewTransition({
+          requestAuthority: editor,
+          selection: environment.selection,
+          reviewId,
+          canonicalKey: MarketingCanonicalKey.make(`audit/review/reopened-${finalAction}-cycle`),
+          expectedVersion: MarketingExpectedVersion.make(3),
+          idempotencyKey: MarketingIdempotencyKey.make(`audit-cycle-${finalAction}-resubmit`),
+          previousSubject: subjectV1,
+          subject: subjectV2,
+          previousTransition: { kind: "review", reference: changesRequested.review },
+          action: "resubmit",
+          rationale: "Submit the exact replacement revision",
+        });
+        const reviewed = yield* environment.service.recordReviewTransition({
+          requestAuthority: reviewer,
+          selection: environment.selection,
+          reviewId,
+          canonicalKey: MarketingCanonicalKey.make(`audit/review/reopened-${finalAction}-cycle`),
+          expectedVersion: MarketingExpectedVersion.make(4),
+          idempotencyKey: MarketingIdempotencyKey.make(
+            `audit-cycle-${finalAction}-complete-review`,
+          ),
+          subject: subjectV2,
+          previousTransition: { kind: "review", reference: resubmitted.review },
+          action: "complete-review",
+          rationale: "The replacement revision satisfies review",
+        });
+        const finalInput = {
+          requestAuthority: owner,
+          selection: environment.selection,
+          decisionId,
+          canonicalKey: MarketingCanonicalKey.make(`audit/approval/reopened-${finalAction}-cycle`),
+          expectedVersion: MarketingExpectedVersion.make(2),
+          idempotencyKey: MarketingIdempotencyKey.make(`audit-cycle-${finalAction}-final`),
+          subject: subjectV2,
+          previousTransition: { kind: "review" as const, reference: reviewed.review },
+          action: finalAction,
+          rationale: `Final ${finalAction} after the complete reopened cycle`,
+        };
+        const finalDecision = yield* environment.service.recordApprovalTransition(finalInput);
+        const repeated = yield* environment.service.recordApprovalTransition(finalInput);
+        assert.equal(finalDecision.beforeState, "reviewed");
+        assert.equal(finalDecision.afterState, finalAction === "approve" ? "approved" : "rejected");
+        assert.equal(finalDecision.aggregateId, requested.aggregateId);
+        assert.equal(finalDecision.aggregateVersion, 8);
+        assert.equal(
+          repeated.decision.revision.revisionId,
+          finalDecision.decision.revision.revisionId,
+        );
+      }),
+  );
+
+  it.effect("permanently reserves claimed audit objects from generic writes", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now.epochMilliseconds);
+      const environment = makeEnvironment(260);
+      const owner = authority(260, "approver");
+      const editor = authority(261, "editor");
+      const reviewer = authority(262, "reviewer");
+      yield* environment.workspaceStore.bootstrap({
+        requestAuthority: owner,
+        selection: environment.selection,
+        idempotencyKey: MarketingIdempotencyKey.make("audit-reservation-bootstrap"),
+      });
+      yield* environment.workspaceStore.join({
+        requestAuthority: editor,
+        selection: environment.selection,
+        role: "editor",
+      });
+      yield* environment.workspaceStore.join({
+        requestAuthority: reviewer,
+        selection: environment.selection,
+        role: "reviewer",
+      });
+      const permissiveFallback: MarketingCanonicalRegistry = {
+        validatePayload: (_context, payload) => Effect.succeed(payload),
+        projectFacts: () => Effect.succeed([]),
+        validateDefinition: () => Effect.void,
+        validateRenderer: () => Effect.void,
+      };
+      const permissiveCanonicalStore = makeMarketingCanonicalStore({
+        workspaceStore: environment.workspaceStore,
+        registry: makeMarketingCanonicalRegistryWithSchemaHandlers({
+          handlers: [marketingAuditCanonicalSchemaHandler],
+          fallback: permissiveFallback,
+        }),
+        authorize: makeMarketingRoleAuthorization<TestAuthority>().authorizeCanonical,
+      });
+
+      const artifactId = MarketingArtifactId.make(`mart_${uuid(270)}`);
+      const artifact = yield* environment.canonicalStore.write({
+        requestAuthority: editor,
+        selection: environment.selection,
+        object: { kind: "artifact", id: artifactId },
+        canonicalKey: MarketingCanonicalKey.make("artifacts/audit-object-reservation"),
+        expectedVersion: MarketingExpectedVersion.make(0),
+        idempotencyKey: MarketingIdempotencyKey.make("audit-reservation-artifact"),
+        schema: {
+          key: MarketingCanonicalRegistryKey.make("artifact/basic"),
+          version: MarketingCanonicalVersion.make(1),
+        },
+        payload: { title: "Audit object reservation" },
+      });
+      const subject = {
+        artifactId,
+        revision: { revisionId: artifact.revisionId, version: artifact.version },
+      };
+      const reviewId = MarketingReviewId.make(`mrev_${uuid(271)}`);
+      const requested = yield* environment.service.recordReviewTransition({
+        requestAuthority: editor,
+        selection: environment.selection,
+        reviewId,
+        canonicalKey: MarketingCanonicalKey.make("audit/review/object-reservation"),
+        expectedVersion: MarketingExpectedVersion.make(0),
+        idempotencyKey: MarketingIdempotencyKey.make("audit-reservation-request"),
+        subject,
+        action: "request-review",
+        rationale: "Claim this review object",
+      });
+
+      const genericWrite = yield* permissiveCanonicalStore
+        .write({
+          requestAuthority: reviewer,
+          selection: environment.selection,
+          object: { kind: "review", id: reviewId },
+          canonicalKey: MarketingCanonicalKey.make("audit/review/object-reservation"),
+          expectedVersion: MarketingExpectedVersion.make(1),
+          idempotencyKey: MarketingIdempotencyKey.make("audit-reservation-generic-write"),
+          schema: {
+            key: MarketingCanonicalRegistryKey.make("review/permissive-generic"),
+            version: MarketingCanonicalVersion.make(1),
+          },
+          payload: { note: "A permissive fallback must not advance a claimed audit object" },
+        })
+        .pipe(Effect.flip);
+      assert.equal(genericWrite._tag, "MarketingCanonicalConflictError");
+      if (genericWrite._tag === "MarketingCanonicalConflictError") {
+        assert.equal(genericWrite.reason, "audit_object_already_claimed");
+      }
+      const unchangedReview = yield* environment.canonicalStore.read({
+        requestAuthority: reviewer,
+        selection: environment.selection,
+        object: { kind: "review", id: reviewId },
+      });
+      assert.equal(unchangedReview.version, 1);
+      assert.equal(unchangedReview.revisionId, requested.review.revision.revisionId);
+
+      const databasePath = organizationWorkspaceDatabasePath(
+        environment.stateRoot,
+        environment.selection.organizationId,
+      );
+      const database = new NodeSqlite.DatabaseSync(databasePath);
+      const aggregateHead = database
+        .prepare(
+          `SELECT current_state AS currentState, aggregate_version AS aggregateVersion,
+                  head_object_id AS headObjectId, head_revision_id AS headRevisionId
+           FROM auldric_marketing_audit_aggregate_heads
+           WHERE aggregate_id = ?`,
+        )
+        .get(requested.aggregateId);
+      assert.deepEqual(aggregateHead, {
+        currentState: "in-review",
+        aggregateVersion: 1,
+        headObjectId: reviewId,
+        headRevisionId: requested.review.revision.revisionId,
+      });
+      const directRevisionId = `mcrv_${uuid(272)}`;
+      assert.throws(
+        () =>
+          database
+            .prepare(
+              `INSERT INTO auldric_canonical_revisions(
+                 revision_id, object_id, object_kind, version, environment_id,
+                 schema_key, schema_version, definition_key, definition_version,
+                 workflow_instance_id, workflow_revision_id, workflow_revision_version,
+                 stage_key, step_key, renderer_key, renderer_version,
+                 projection_source_object_id, projection_source_revision_id,
+                 projection_source_version, payload_json, payload_sha256,
+                 actor_id, idempotency_key, created_at
+               )
+               SELECT ?, object_id, object_kind, version + 1, environment_id,
+                      'review/permissive-generic', 1, definition_key, definition_version,
+                      workflow_instance_id, workflow_revision_id, workflow_revision_version,
+                      stage_key, step_key, renderer_key, renderer_version,
+                      projection_source_object_id, projection_source_revision_id,
+                      projection_source_version, payload_json, payload_sha256,
+                      actor_id, ?, created_at
+               FROM auldric_canonical_revisions
+               WHERE revision_id = ?`,
+            )
+            .run(
+              directRevisionId,
+              "audit-reservation-direct-generic-write",
+              requested.review.revision.revisionId,
+            ),
+        /claimed Marketing audit objects require their audit schema/u,
+      );
+      const directRevisionCount = database
+        .prepare(
+          `SELECT COUNT(*) AS count
+           FROM auldric_canonical_revisions
+           WHERE revision_id = ?`,
+        )
+        .get(directRevisionId) as unknown as { readonly count: number };
+      database.close();
+      assert.equal(directRevisionCount.count, 0);
+
+      const completed = yield* environment.service.recordReviewTransition({
+        requestAuthority: reviewer,
+        selection: environment.selection,
+        reviewId,
+        canonicalKey: MarketingCanonicalKey.make("audit/review/object-reservation"),
+        expectedVersion: MarketingExpectedVersion.make(1),
+        idempotencyKey: MarketingIdempotencyKey.make("audit-reservation-complete"),
+        subject,
+        previousTransition: { kind: "review", reference: requested.review },
+        action: "complete-review",
+        rationale: "The legitimate audit transition still succeeds",
+      });
+      assert.equal(completed.aggregateId, requested.aggregateId);
+      assert.equal(completed.aggregateVersion, 2);
+      assert.equal(completed.review.revision.version, 2);
+
+      const decisionId = MarketingDecisionId.make(`mdec_${uuid(273)}`);
+      const approved = yield* environment.service.recordApprovalTransition({
+        requestAuthority: owner,
+        selection: environment.selection,
+        decisionId,
+        canonicalKey: MarketingCanonicalKey.make("audit/approval/object-reservation"),
+        expectedVersion: MarketingExpectedVersion.make(0),
+        idempotencyKey: MarketingIdempotencyKey.make("audit-reservation-approve"),
+        subject,
+        previousTransition: { kind: "review", reference: completed.review },
+        action: "approve",
+        rationale: "Claim the decision object",
+      });
+      const genericDecisionWrite = yield* permissiveCanonicalStore
+        .write({
+          requestAuthority: owner,
+          selection: environment.selection,
+          object: { kind: "decision", id: decisionId },
+          canonicalKey: MarketingCanonicalKey.make("audit/approval/object-reservation"),
+          expectedVersion: MarketingExpectedVersion.make(1),
+          idempotencyKey: MarketingIdempotencyKey.make("audit-reservation-generic-decision-write"),
+          schema: {
+            key: MarketingCanonicalRegistryKey.make("decision/permissive-generic"),
+            version: MarketingCanonicalVersion.make(1),
+          },
+          payload: { note: "A claimed decision cannot become generic content" },
+        })
+        .pipe(Effect.flip);
+      assert.equal(genericDecisionWrite._tag, "MarketingCanonicalConflictError");
+      if (genericDecisionWrite._tag === "MarketingCanonicalConflictError") {
+        assert.equal(genericDecisionWrite.reason, "audit_object_already_claimed");
+      }
+      const unchangedDecision = yield* environment.canonicalStore.read({
+        requestAuthority: owner,
+        selection: environment.selection,
+        object: { kind: "decision", id: decisionId },
+      });
+      assert.equal(unchangedDecision.version, 1);
+      assert.equal(unchangedDecision.revisionId, approved.decision.revision.revisionId);
+      const decisionDatabase = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
+      const approvedHead = decisionDatabase
+        .prepare(
+          `SELECT current_state AS currentState, aggregate_version AS aggregateVersion,
+                  head_object_id AS headObjectId, head_revision_id AS headRevisionId
+           FROM auldric_marketing_audit_aggregate_heads
+           WHERE aggregate_id = ?`,
+        )
+        .get(requested.aggregateId);
+      decisionDatabase.close();
+      assert.deepEqual(approvedHead, {
+        currentState: "approved",
+        aggregateVersion: 3,
+        headObjectId: decisionId,
+        headRevisionId: approved.decision.revision.revisionId,
+      });
+      const reopened = yield* environment.service.recordApprovalTransition({
+        requestAuthority: owner,
+        selection: environment.selection,
+        decisionId,
+        canonicalKey: MarketingCanonicalKey.make("audit/approval/object-reservation"),
+        expectedVersion: MarketingExpectedVersion.make(1),
+        idempotencyKey: MarketingIdempotencyKey.make("audit-reservation-reopen"),
+        subject,
+        previousTransition: { kind: "decision", reference: approved.decision },
+        action: "reopen",
+        rationale: "The legitimate decision transition still succeeds",
+      });
+      assert.equal(reopened.aggregateId, requested.aggregateId);
+      assert.equal(reopened.aggregateVersion, 4);
+      assert.equal(reopened.decision.revision.version, 2);
+    }),
   );
 
   it.effect("atomically binds each aggregate to one review and one decision object", () =>

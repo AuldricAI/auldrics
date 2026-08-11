@@ -988,6 +988,7 @@ const organizationSchemaV5Triggers = [
   "auldric_canonical_artifact_references_immutable_update",
   "auldric_canonical_artifact_references_reject_non_artifact",
   "auldric_canonical_artifact_references_reject_sealed_insert",
+  "auldric_canonical_revisions_reject_claimed_audit_object_schema",
   "auldric_marketing_audit_aggregate_heads_immutable_delete",
   "auldric_marketing_audit_aggregate_heads_validate_insert",
   "auldric_marketing_audit_aggregate_heads_validate_target_update",
@@ -1703,6 +1704,28 @@ function createOrganizationSchemaV5Objects(database: NodeSqlite.DatabaseSync): v
     BEFORE DELETE ON auldric_marketing_audit_object_claims
     BEGIN
       SELECT RAISE(ABORT, 'Marketing audit object claims are immutable');
+    END;
+
+    CREATE TRIGGER auldric_canonical_revisions_reject_claimed_audit_object_schema
+    BEFORE INSERT ON auldric_canonical_revisions
+    WHEN EXISTS (
+      SELECT 1
+      FROM auldric_marketing_audit_object_claims AS c
+      WHERE c.object_id = NEW.object_id
+        AND NOT (
+          (c.object_kind = 'review'
+            AND NEW.object_kind = 'review'
+            AND NEW.schema_key = 'audit/review-transition'
+            AND NEW.schema_version = 1)
+          OR
+          (c.object_kind = 'decision'
+            AND NEW.object_kind = 'decision'
+            AND NEW.schema_key = 'audit/approval-transition'
+            AND NEW.schema_version = 1)
+        )
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'claimed Marketing audit objects require their audit schema');
     END;
 
     CREATE TRIGGER auldric_marketing_audit_subject_claims_validate_insert
