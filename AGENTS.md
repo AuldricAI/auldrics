@@ -4,6 +4,32 @@ T3 Code is a minimal GUI for coding agents. A Node WebSocket server wraps provid
 
 You can think of T3 Code as an open source "bring-your-own-subscription" alternative to apps like Claude Desktop, Codex App, Cursor Glass and Conductor.
 
+## Auldrics downstream direction
+
+This repository is the Auldrics downstream distribution of T3 Code. Treat T3 like an actively
+updated platform core: preserve its providers, agents, sub-agents, sessions, tools, Connect,
+remote transport, Git, terminal, preview, checkpoints, and web/desktop/mobile foundations.
+
+Auldrics is the outward product and Marketing-first experience. It owns Clerk-backed human and
+organization identity, the hosted team data plane, sources, Day 0, Strategy, GTM, artifacts,
+collaboration, private prompts and workflows, usage, entitlements, and billing. Native T3 Dev is
+retained as an explicit capability; do not rewrite or duplicate it.
+
+- Clerk is the human/team authority. T3 authentication secures an execution environment and is not
+  a second human identity system.
+- Hosted Auldrics storage is canonical for shared customer work. Git remains optional export and
+  implementation tooling, not the teamwork database.
+- Product-specific code stays behind small Auldrics-owned boundaries. Generic platform changes
+  should be minimized, documented, tested across applicable clients, and proposed upstream when
+  practical.
+- Every release pins an exact T3 commit and rehearses the next upstream intake. Do not merge legacy
+  Auldric history or create provider, session, Connect, mobile, or transport forks.
+- Private prompts and catalogs remain server-owned. Customer downloads contain their outputs and
+  provenance, not private prompt recipes.
+
+The canonical decision and reset record live in
+[docs/architecture/auldrics-downstream.md](docs/architecture/auldrics-downstream.md).
+
 ## What makes T3 Code special?
 
 We have over 100,000 users who love T3 Code. It's important we maintain the things they love as we continue to iterate on the product. Here's a brief list of the things we can never compromise on.
